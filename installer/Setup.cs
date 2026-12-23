@@ -178,6 +178,10 @@ sealed class SetupWindow : Form
                             continue;
                         }
 
+                        // Keep the user's settings when updating an existing installation.
+                        if (name.StartsWith("config/", StringComparison.OrdinalIgnoreCase) && File.Exists(path))
+                            continue;
+
                         string dir = Path.GetDirectoryName(path);
                         if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
 

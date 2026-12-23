@@ -2,6 +2,8 @@
 
 [English](README.md) | **Русский**
 
+**[Скачать SuperD3Hud-Setup.exe для Windows x64](https://github.com/NiceClown/SuperD3Hud/releases/latest/download/SuperD3Hud-Setup.exe)** · [Все версии и контрольные суммы](https://github.com/NiceClown/SuperD3Hud/releases)
+
 Локальный лаунчер, менеджер плагинов и собственная карта для Diablo III.
 Объединяет запуск игры, управление HUD-движком, наложение карты и движок
 макросов в одном окне.
@@ -224,8 +226,7 @@
 
 ## Установка
 
-1. Скопируйте `SuperD3Hud-Setup.exe` в любую папку (например, в
-   `C:\SuperD3Hud`).
+1. Скачайте [SuperD3Hud-Setup.exe](https://github.com/NiceClown/SuperD3Hud/releases/latest/download/SuperD3Hud-Setup.exe) в отдельную папку с правом записи, например `C:\SuperD3Hud`. Через **Code → Download ZIP** скачиваются только исходники.
 2. Запустите его. Установщик распакует рядом с собой лаунчер, библиотеки
    плагинов TurboHUD, компилятор Roslyn, примеры плагинов и настройки по
    умолчанию, после чего запустит лаунчер.

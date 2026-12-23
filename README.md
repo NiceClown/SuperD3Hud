@@ -2,6 +2,8 @@
 
 **English** | [Русский](README.ru.md)
 
+**[Download SuperD3Hud-Setup.exe for Windows x64](https://github.com/NiceClown/SuperD3Hud/releases/latest/download/SuperD3Hud-Setup.exe)** · [All releases and checksums](https://github.com/NiceClown/SuperD3Hud/releases)
+
 A standalone local launcher, plugin host, Diablo III-styled map overlay, built-in HUD, and smart town macro engine for **Diablo III** (`2.8.0.99920`). Combines game launching, TurboHUD-compatible `.cs` plugins, 60 FPS overlay rendering, and configurable town/rift automation in a single portable application.
 
 > **Important Notice.** SuperD3Hud is an independent project. It does not decrypt protected plugins, does not bypass subscription or license checks, and never contacts any third-party servers. Everything runs locally on your machine and manages open `.cs` plugins only. Commercial third-party plugins still require a valid license from their respective authors.
@@ -68,7 +70,7 @@ The only optional network request is checking public GitHub Releases on your con
 
 ## Installation (Portable)
 
-1. Copy `SuperD3Hud-Setup.exe` into any folder (e.g. `C:\SuperD3Hud`).
+1. Save [SuperD3Hud-Setup.exe](https://github.com/NiceClown/SuperD3Hud/releases/latest/download/SuperD3Hud-Setup.exe) in a separate writable folder (e.g. `C:\SuperD3Hud`). GitHub's **Code → Download ZIP** contains only the source tree.
 2. Run it to unpack the launcher, `Turbo.Plugins.dll`, `Turbo.Plugins.Default.dll`, SharpDX libraries, bundled Roslyn compiler, examples, and default configuration in place.
 3. Launch Diablo III and play — the launcher finds the game automatically and compiles local `.cs` plugins using the bundled compiler.
 

@@ -20,7 +20,6 @@ $setupExe = Join-Path $root 'SuperD3Hud-Setup.exe'
 
 if (-not $SkipBuild) {
     Write-Host 'Building the launcher...'
-    Get-Process SuperD3Hud -ErrorAction SilentlyContinue | Stop-Process -Force
     & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'build.ps1')
     if ($LASTEXITCODE -ne 0) { throw 'The launcher build failed.' }
 }
@@ -31,8 +30,7 @@ New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
 
 function Add-File([string]$relative, [string]$source) {
     if (-not (Test-Path $source)) {
-        Write-Host ('  skipped (not found): ' + $relative)
-        return
+        throw ('Missing required installer file: ' + $relative)
     }
     $target = Join-Path $stageDir $relative
     $dir = Split-Path -Parent $target
@@ -49,6 +47,7 @@ foreach ($dll in @('SharpDX.dll','SharpDX.Direct2D1.dll','SharpDX.Direct3D11.dll
     Add-File $dll (Join-Path $binDir $dll)
 }
 Add-File 'README.md' (Join-Path $root 'README.md')
+Add-File 'README.ru.md' (Join-Path $root 'README.ru.md')
 Add-File 'LICENSE' (Join-Path $root 'LICENSE')
 
 # The compiler that builds the plugins of the user on their own computer.
@@ -56,7 +55,7 @@ $roslynSource = Join-Path $binDir 'roslyn'
 if (-not (Test-Path $roslynSource)) {
     $roslynSource = 'D:\ARL\th\TurboHUD_LightningMOD_For_D3\TurboHUD\roslyn'
 }
-if (-not (Test-Path $roslynSource)) { throw 'The Roslyn compiler is missing; the plugins would not build.' }
+if (-not (Test-Path (Join-Path $roslynSource 'csc.exe'))) { throw 'The Roslyn compiler is missing; the plugins would not build.' }
 $roslynTarget = Join-Path $stageDir 'roslyn'
 New-Item -ItemType Directory -Force -Path $roslynTarget | Out-Null
 Copy-Item (Join-Path $roslynSource '*') $roslynTarget -Recurse -Force
@@ -71,8 +70,6 @@ if (Test-Path $examplesSource) {
 foreach ($name in @('plugins-turbohud','plugins-local')) {
     $dir = Join-Path $stageDir $name
     New-Item -ItemType Directory -Force -Path $dir | Out-Null
-    $readme = Join-Path $binDir ($name + '\readme.txt')
-    if (Test-Path $readme) { Copy-Item $readme (Join-Path $dir 'readme.txt') -Force }
 }
 
 # The settings. They are written from scratch, so no path of this computer
@@ -143,12 +140,8 @@ WaypointKey=77
 [System.IO.File]::WriteAllText((Join-Path $configDir 'settings.ini'), $settings,
                                 (New-Object System.Text.UTF8Encoding($false)))
 
-# The list of the plugins of TurboHUD with their state: the same set that the
-# launcher uses here, so the fork behaves the same on any computer.
-Add-File 'config\turbohud_state.txt' (Join-Path $binDir 'config\turbohud_state.txt')
-Add-File 'config\plugin_descriptions.json' (Join-Path $binDir 'config\plugin_descriptions.json')
-Add-File 'config\macros.json' (Join-Path $binDir 'config\macros.json')
-Add-File 'config\plugins_local_state.txt' (Join-Path $binDir 'config\plugins_local_state.txt')
+# Only ship the reviewed defaults. Never copy personal files from bin/config.
+Add-File 'config\turbohud_state.txt' (Join-Path $installerDir 'turbohud_state.txt')
 
 Write-Host 'Packing the archive...'
 if (Test-Path $payload) { Remove-Item $payload -Force }
