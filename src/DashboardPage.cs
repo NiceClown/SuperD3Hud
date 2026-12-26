@@ -39,7 +39,7 @@ namespace SuperD3Hud
 
             _timer = new Timer();
             _timer.Interval = 2000;
-            _timer.Tick += delegate { RefreshState(); };
+            _timer.Tick += delegate { if (Visible) RefreshState(); };
             _timer.Start();
             RefreshAll();
         }
@@ -51,7 +51,7 @@ namespace SuperD3Hud
         private void Build()
         {
             Controls.Add(Ui.Header("Обзор",
-                "Запустите игру — карта и плагины уже работают. Здесь только дополнительные настройки."));
+                "SuperD3Hud подключается к Diablo III автоматически. После входа в мир здесь появится состояние карты."));
 
             Panel host;
             TableLayoutPanel body = Ui.PageBody(out host);
@@ -125,7 +125,7 @@ namespace SuperD3Hud
             TableLayoutPanel card = Ui.Card("Карта", out stack);
 
             Ui.Row(stack, Ui.Hint(
-                "Миникарта, большая карта по Tab и отдельная панель. Работает сразу после запуска игры."));
+                "Выберите, где показывать этаж и как определять открытие большой карты."));
 
             _mapEnabled = Ui.DarkCheck("Показывать карту");
             _mapEnabled.CheckedChanged += delegate { OnMapToggled(); };
@@ -133,7 +133,7 @@ namespace SuperD3Hud
 
             Button open = Ui.Secondary("Настроить карту", delegate { _main.ShowPage("map"); });
             Ui.Tip(open, "Масштаб, прозрачность, большая карта и проверка сборки игры.");
-            Ui.Row(stack, Ui.Buttons(open));
+            Ui.Row(stack, Ui.Buttons(open, Ui.Secondary("Метки и HUD", delegate { _main.ShowPage("overlay"); })));
 
             return card;
         }
@@ -144,45 +144,27 @@ namespace SuperD3Hud
             TableLayoutPanel card = Ui.Card("Плагины", out stack);
 
             Ui.Row(stack, Ui.Hint(
-                "Свои плагины SuperD3Hud работают без сторонних программ. " +
-                "Добавьте .cs-файл в папку плагинов — он подхватится автоматически."));
-
-            Button open = Ui.Secondary("Открыть плагины", delegate { _main.ShowPage("plugins"); });
-            Button folder = Ui.Secondary("Папка плагинов", delegate
+                "В разделе TurboHUD можно подключить .cs, посмотреть ошибки и найти медленные плагины."));
+            Button open = Ui.Secondary("Управление плагинами", delegate { _main.ShowPage("plugins"); });
+            Button folder = Ui.Secondary("Папка TurboHUD", delegate
+            {
+                if (_main.TurboRuntime != null) PluginManager.OpenFolder(_main.TurboRuntime.Folder);
+            });
+            Button own = Ui.Secondary("Папка SuperD3Hud", delegate
             {
                 if (_main.PluginRuntime != null) PluginManager.OpenFolder(_main.PluginRuntime.Folder);
             });
-            Button reload = Ui.Secondary("Перечитать", delegate
-            {
-                if (_main.PluginRuntime == null) return;
-                try
-                {
-                    _main.PluginRuntime.Load();
-                    _main.SetStatus("Плагины перечитаны.");
-                    RefreshState();
-                }
-                catch (Exception ex) { _main.Log("Плагины: " + ex.Message); }
-            });
-            Ui.Tip(open, "Список плагинов, включение и описания.");
-            Ui.Tip(folder, "Сюда кладутся .cs-файлы плагинов.");
-            Ui.Tip(reload, "Перекомпилировать плагины после правки файлов.");
-            Ui.Row(stack, Ui.Buttons(open, folder, reload));
+            Ui.Row(stack, Ui.Buttons(open, folder, own));
 
             return card;
         }
 
-        /// <summary>A calm closing card: nothing to do is the normal state.</summary>
         private TableLayoutPanel BuildReadyCard()
         {
             TableLayoutPanel stack;
-            TableLayoutPanel card = Ui.Card("Готово к работе", out stack);
+            TableLayoutPanel card = Ui.Card("Файлы и диагностика", out stack);
 
-            Ui.Row(stack, Ui.Hint(
-                "Ничего настраивать не нужно: откройте игру, и карта с плагинами появятся сами. " +
-                "Макросы — в соседнем разделе. Профили и настройки HUD-движка скрыты: " +
-                "включите «Расширенные настройки» внизу слева, если они понадобятся."));
-
-            Button config = Ui.Secondary("Открыть config", delegate { PluginManager.OpenFolder(AppPaths.ConfigDir); });
+            Button config = Ui.Secondary("Папка настроек", delegate { PluginManager.OpenFolder(AppPaths.ConfigDir); });
             Button check = Ui.Secondary("Проверить пути", delegate { _main.CheckPaths(); });
             Ui.Tip(config, "Все настройки, профили и заметки хранятся здесь.");
             Ui.Tip(check, "Проверяет, что игра и папки найдены.");
@@ -266,57 +248,45 @@ namespace SuperD3Hud
         private void RefreshState()
         {
             bool game = InputSender.IsGameRunning();
-            Ui.SetState(_gameState, game ? "• Игра: запущена" : "• Игра: не запущена",
-                game ? Ui.Ok : Ui.MutedColor);
+            Game.GameService data = _main.GameService;
+            Game.MonsterMarker boss = data == null || !game ? null : data.Actors.NearestBoss;
+            Ui.SetState(_gameState, (game ? "Diablo III запущена" : "Ожидание запуска Diablo III") +
+                (boss != null ? "    ·    Ближайший босс    " + boss.BossCaption : ""), game ? Ui.Ok : Ui.MutedColor);
 
-            MapSettings map = _main.MapSettings;
-            bool supported = _main.MapService != null && _main.MapService.BuildSupported;
-            if (!map.Enabled)
-                Ui.SetState(_mapState, "• Карта: выключена", Ui.MutedColor);
-            else if (!supported)
-                Ui.SetState(_mapState, "• Карта: сборка игры не поддерживается", Ui.DangerColor);
-            else if (game)
-                Ui.SetState(_mapState, "• Карта: работает", Ui.Ok);
+            MapService service = _main.MapService;
+            if (!_main.MapSettings.Enabled)
+                Ui.SetState(_mapState, "Карта выключена", Ui.MutedColor);
+            else if (service == null || !service.BuildChecked)
+                Ui.SetState(_mapState, "Карта    ·    Ожидание проверки клиента", Ui.MutedColor);
+            else if (!service.BuildSupported)
+                Ui.SetState(_mapState, string.IsNullOrEmpty(service.GameExecutable) ? "Клиент игры не найден" :
+                    "Карта    ·    Версия игры не поддерживается", Ui.DangerColor);
+            else if (!game)
+                Ui.SetState(_mapState, "Карта    ·    Версия игры поддерживается", Ui.Ok);
             else
-                Ui.SetState(_mapState, "• Карта: готова, ждёт игру", Ui.Accent);
+                Ui.SetState(_mapState, "Карта    ·    " + service.Status,
+                    !string.IsNullOrEmpty(service.LastError) ? Ui.DangerColor : Ui.Accent);
 
-            int total = 0, enabled = 0, broken = 0;
+            int total = 0, enabled = 0, broken = 0, turbo = 0, available = 0;
             if (_main.PluginRuntime != null)
-            {
                 foreach (Plugins.PluginEntry entry in _main.PluginRuntime.Plugins)
                 {
                     total++;
                     if (entry.Enabled && entry.Compiled) enabled++;
                     if (!entry.Compiled) broken++;
                 }
-            }
-
-            if (broken > 0)
-                Ui.SetState(_pluginsState,
-                    "• Плагины: " + enabled + " из " + total + ", с ошибкой " + broken,
-                    Ui.DangerColor);
-            else if (total == 0)
-                Ui.SetState(_pluginsState, "• Плагины: нет", Ui.MutedColor);
-            else
-                Ui.SetState(_pluginsState,
-                    "• Плагины: " + enabled + " из " + total + " включено" + TurboSuffix(),
-                    enabled > 0 ? Ui.Ok : Ui.MutedColor);
-        }
-
-        /// <summary>TurboHUD plugins in the same status line, when there are any.</summary>
-        private string TurboSuffix()
-        {
-            TurboHud.TurboHostRuntime runtime = _main.TurboRuntime;
-            if (runtime == null) return "";
-
-            int total = 0, enabled = 0;
-            foreach (TurboHud.TurboPluginEntry entry in runtime.Plugins)
-            {
-                total++;
-                if (entry.Enabled && entry.Compiled) enabled++;
-            }
-            if (total == 0) return "";
-            return "   •   TurboHUD: " + enabled + " из " + total;
+            if (_main.TurboRuntime != null)
+                foreach (TurboHud.TurboPluginEntry entry in _main.TurboRuntime.Plugins)
+                {
+                    available++;
+                    if (entry.Enabled && entry.Compiled && entry.Instance != null) turbo++;
+                    if (entry.HasProblem) broken++;
+                }
+            string summary = string.Format("Включено    ·    TurboHUD   {0} из {1}     ·     SuperD3Hud   {2} из {3}",
+                turbo, available, enabled, total);
+            if (broken > 0) summary += "     ·     С ошибками   " + broken;
+            Ui.SetState(_pluginsState, summary, broken > 0 ? Ui.DangerColor :
+                turbo + enabled > 0 ? Ui.Ok : Ui.MutedColor);
         }
 
         private void StartGame()

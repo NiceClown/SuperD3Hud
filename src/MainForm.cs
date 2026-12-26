@@ -34,6 +34,8 @@ namespace SuperD3Hud
         private HudOverlayPage _overlayPage;
         private MapService _mapService;
         private MapOverlay _mapOverlay;
+        private MapOverlay _panelOverlay;
+        internal string MapSignal { get { return _largeTracker.LastSignal ?? "Ожидание входа в мир"; } }
         private MapOverlay _largeOverlay;
         private LargeMapTracker _largeTracker = new LargeMapTracker();
         private Plugins.PluginRuntime _pluginRuntime;
@@ -54,10 +56,15 @@ namespace SuperD3Hud
 
         private string _lastOverlayError = "";
         private System.Windows.Forms.Timer _mapTimer;
-        private int _lastMapRevision = -1;
-        private double _lastDrawX;
-        private double _lastDrawY;
-        private DateTime _lastDrawUtc = DateTime.MinValue;
+        private DateTime _nextInactiveTick;
+        private bool _activeFrame;
+        private int _presentedWorld;
+        private bool _presentedLarge;
+        internal double AverageFrameMs { get; private set; }
+        internal double FramesPerSecond { get; private set; }
+        private static readonly List<Game.MonsterMarker> NoMonsters = new List<Game.MonsterMarker>();
+        private static readonly List<Game.LootMarker> NoLoot = new List<Game.LootMarker>();
+        private static readonly List<Game.InteractiveMarker> NoObjects = new List<Game.InteractiveMarker>();
 
         // ---- Thread-safe logging -------------------------------------------
         // Log() is called from the map reader, the game reader, the macro thread
@@ -180,7 +187,7 @@ namespace SuperD3Hud
             sideBottom.Controls.Add(mode);
 
             Label ver = new Label();
-            ver.Text = "v" + Program.Version + "  •  без сети";
+            ver.Text = "v" + Program.Version + "   ·   Windows x64";
             ver.Font = Ui.FontBody;
             ver.ForeColor = Ui.MutedColor;
             ver.AutoSize = true;
@@ -320,7 +327,8 @@ namespace SuperD3Hud
                 : "Простой режим: только основные разделы.");
         }
 
-        private void AddNav(Panel host, string key, string text)        {
+        private void AddNav(Panel host, string key, string text)
+        {
             Button b = new Button();
             b.Text = "   " + text;
             b.TextAlign = ContentAlignment.MiddleLeft;
@@ -334,6 +342,14 @@ namespace SuperD3Hud
             b.Dock = DockStyle.Top;
             b.Cursor = Cursors.Hand;
             b.Tag = key;
+            b.FlatAppearance.MouseOverBackColor = Ui.Panel2;
+            b.FlatAppearance.MouseDownBackColor = Ui.Border;
+            b.Paint += delegate(object sender, PaintEventArgs args)
+            {
+                if (_activePage == key)
+                    using (SolidBrush stripe = new SolidBrush(Ui.Accent))
+                        args.Graphics.FillRectangle(stripe, 0, 5, 3, b.Height - 10);
+            };
             b.Click += delegate { ShowPage(key); };
             b.MouseEnter += delegate
             {
@@ -375,8 +391,11 @@ namespace SuperD3Hud
             // the public Turbo.Plugins API. It is independent of the engine.
             _turboRuntime = new TurboHud.TurboHostRuntime();
             _turboRuntime.Log += delegate(string text) { Log(text); };
-            try { _turboRuntime.Load(); }
-            catch (Exception ex) { Log("TurboHUD: " + ex.Message); }
+            if (RenderMode)
+            {
+                try { _turboRuntime.Load(); }
+                catch (Exception ex) { Log("TurboHUD: " + ex.Message); }
+            }
 
             _pluginsPage = new PluginsPage(this);
             _macrosPage = new MacrosPage(this);
@@ -414,6 +433,7 @@ namespace SuperD3Hud
 
             if (_workersStarted || RenderMode) return;
             _workersStarted = true;
+            _pluginsPage.StartTurbo();
             try { StartMap(); }
             catch (Exception ex) { Log("Карта: запуск не удался: " + ex.Message); }
             try { StartUpdateCheck(); }
@@ -517,7 +537,8 @@ namespace SuperD3Hud
                     || settings.ShowDamageMeter || (_turboRuntime != null && _turboRuntime.AnyEnabled);
                 features.Buffs = settings.ShowBuffs || (_turboRuntime != null && _turboRuntime.AnyEnabled);
                 features.Skills = settings.ShowSkills || settings.ShowHealth || (_turboRuntime != null && _turboRuntime.AnyEnabled);
-                features.Inventory = settings.ShowInventory || (MacroSettings != null && MacroSettings.Enabled && MacroSettings.SmartMode);
+                features.Inventory = settings.ShowInventory || (_turboRuntime != null && _turboRuntime.AnyEnabled)
+                    || (MacroSettings != null && MacroSettings.Enabled && MacroSettings.SmartMode);
                 _gameService.ApplySettings();
 
                 for (int i = 0; i < 6; i++)
@@ -531,7 +552,7 @@ namespace SuperD3Hud
             if (_largeTracker != null)
                 _largeTracker.Configure(settings.LargeMapKey, 0x78, settings.WaypointKey);
             if (_hudOverlay != null && !_hudOverlay.IsDisposed)
-                _hudOverlay.Visible = settings.Enabled && InputSender.IsGameForeground();
+                if (!settings.Enabled) HideHud();
         }
 
         /// <summary>
@@ -584,6 +605,15 @@ namespace SuperD3Hud
 
         private void LogFrameTime(double milliseconds)
         {
+            if (!_activeFrame)
+            {
+                _frameStatsAt = DateTime.MinValue;
+                _frameCount = 0;
+                _frameTimeSum = 0;
+                // Keep the last sample available on the settings page after Alt+Tab.
+                if (_gameService == null || !_gameService.IsAttached) AverageFrameMs = FramesPerSecond = 0;
+                return;
+            }
             _frameCount++;
             _frameTimeSum += milliseconds;
             if (_frameStatsAt == DateTime.MinValue)
@@ -593,6 +623,11 @@ namespace SuperD3Hud
             }
 
             double seconds = (DateTime.UtcNow - _frameStatsAt).TotalSeconds;
+            if (seconds >= 1)
+            {
+                AverageFrameMs = _frameTimeSum / Math.Max(1, _frameCount);
+                FramesPerSecond = (_frameCount - 1) / seconds;
+            }
             if (seconds < 10) return;
 
             int frames = _frameCount;
@@ -610,99 +645,126 @@ namespace SuperD3Hud
             if (_mapService == null) return;
             MapSettings settings = MapSettings;
 
-            bool foreground = InputSender.IsGameForeground();
-            if (_largeTracker != null)
-                _largeTracker.Poll(foreground, settings.LargeAuto);
-
+            Rectangle client = Rectangle.Empty;
+            bool hasClient = InputSender.TryGetGameClientRect(out client);
+            bool foreground = hasClient && InputSender.IsGameForeground();
             List<MapPolygon> polygons;
             MapPoint player;
             bool hasPlayer;
             string status;
-            _mapService.GetState(out polygons, out player, out hasPlayer, out status);
+            int mapWorld;
+            _mapService.GetState(out polygons, out player, out hasPlayer, out status, out mapWorld);
 
-            // The game service reads the character far more often than the map
-            // service, so its position is the smooth one; the map service only
-            // knows whether a position is known at all.
-            float smoothX, smoothY;
-            if (_gameService != null)
+            float x = 0, y = 0;
+            int world = _gameService == null ? 0 : _gameService.GetPlayerFrame(out x, out y);
+            if (world != 0) player = new MapPoint(x, y);
+            bool worldReady = world != 0 && world == mapWorld && hasPlayer && polygons.Count != 0;
+            _activeFrame = foreground && world != 0;
+            _largeTracker.Poll(foreground, settings.DetectionMode, world, client);
+
+            // Never publish the previous world's coordinates on the new floor.
+            // Hide the old windows before any potentially slow plugin callback.
+            bool large = _largeTracker.Visible;
+            if (_presentedWorld != world || _presentedLarge != large)
             {
-                _gameService.GetSmoothPlayer(out smoothX, out smoothY);
-                if (_gameService.PlayerKnown)
+                // Clear the last surface before a plugin sees the transition.
+                // Reset hidden views too: dynamic world IDs can be reused.
+                HideOverlay(_pluginOverlay);
+                HideHud();
+                if (_presentedWorld != world)
                 {
-                    player = new MapPoint(smoothX, smoothY);
-                    hasPlayer = true;
+                    foreach (MapOverlay view in new MapOverlay[] { _mapOverlay, _panelOverlay, _largeOverlay })
+                    {
+                        HideOverlay(view);
+                        if (view != null && !view.IsDisposed) view.SetWorld(world);
+                    }
                 }
+                _presentedWorld = world;
+                _presentedLarge = large;
             }
-
-            Guard("клавиши", delegate { TickSkillKeys(); });
-            Guard("маркеры", delegate { ApplyMarkers(); });
-            Guard("плагины", delegate { TickPlugins(polygons, player, hasPlayer); });
-            Guard("HUD", delegate { TickHud(); });
-
-            if (!settings.Enabled)
+            bool showFloor = _activeFrame && settings.Enabled && worldReady;
+            if (!showFloor || large || !settings.ShowMinimap) HideOverlay(_mapOverlay);
+            if (!showFloor || large || !settings.ShowPanel) HideOverlay(_panelOverlay);
+            if (!showFloor || !large || !settings.ShowLargeMap) HideOverlay(_largeOverlay);
+            if (!_activeFrame || large) HideHud();
+            if (!_activeFrame)
             {
+                HideOverlay(_pluginOverlay);
+                if (DateTime.UtcNow < _nextInactiveTick) return;
+                _nextInactiveTick = DateTime.UtcNow.AddMilliseconds(250);
+            }
+            else
+            {
+                _nextInactiveTick = DateTime.MinValue;
+                Guard("клавиши", TickSkillKeys);
+            }
+            Guard("плагины", delegate { TickPlugins(worldReady ? polygons : null, player, world, client); });
+            // A plugin may have blocked long enough for the reader to enter
+            // another world. Do not mix its actors with this frame's terrain.
+            if (_activeFrame && (!InputSender.IsGameForeground() || !_gameService.IsCurrentWorld(world)))
+            {
+                HideOverlay(_pluginOverlay);
+                HideHud();
                 HideOverlay(_mapOverlay);
+                HideOverlay(_panelOverlay);
                 HideOverlay(_largeOverlay);
-                if (_largeTracker != null) _largeTracker.Reset();
+                _largeTracker.Reset();
                 return;
             }
+            if (_activeFrame && !large) Guard("HUD", TickHud);
+            if (!showFloor) return;
 
-            Guard("миникарта", delegate { UpdateSmallOverlay(settings, polygons, player, hasPlayer, status); });
-            Guard("большая карта", delegate { UpdateLargeOverlay(settings, polygons, player, hasPlayer); });
+            Game.ActorSnapshot actors = _gameService.Actors;
+            if (actors.WorldId != world) actors = null;
+            if (large)
+            {
+                if (settings.ShowLargeMap)
+                    Guard("большая карта", delegate { PresentMap(ref _largeOverlay, null, client, polygons, player, world, actors); });
+                return;
+            }
+            if (settings.ShowMinimap)
+            {
+                Rectangle mini = MapProjection.MinimapBounds(client.Width, client.Height);
+                mini.Offset(client.Location);
+                Guard("миникарта", delegate { PresentMap(ref _mapOverlay, MapOverlayMode.Minimap, mini, polygons, player, world, actors); });
+            }
+            if (settings.ShowPanel)
+            {
+                int size = Math.Max(120, Math.Min(900, settings.PanelSize));
+                Rectangle panel = new Rectangle(settings.PanelX >= 0 ? settings.PanelX : 40,
+                    settings.PanelY >= 0 ? settings.PanelY : 40, size, size);
+                Guard("панель", delegate { PresentMap(ref _panelOverlay, MapOverlayMode.Panel, panel, polygons, player, world, actors); });
+            }
         }
 
-        /// <summary>
-        /// True when the overlay has to be repainted: the geometry changed, the
-        /// player moved, or an animated marker needs a new frame. Skipping
-        /// identical frames keeps a full-screen overlay cheap.
-        /// </summary>
-        private bool ShouldRedraw(int revision, MapPoint player)
+        private void PresentMap(ref MapOverlay overlay, MapOverlayMode? view, Rectangle bounds,
+                                List<MapPolygon> polygons, MapPoint player, int world, Game.ActorSnapshot actors)
         {
-            DateTime now = DateTime.UtcNow;
-            bool changed = revision != _lastMapRevision
-                || Math.Abs(player.X - _lastDrawX) > 0.05
-                || Math.Abs(player.Y - _lastDrawY) > 0.05;
-
-            bool animated = false;
-            if (_gameService != null && HudSettings.ShowLootMarkers)
-                animated = _gameService.Actors.Loot.Count > 0;
-
-            // Animated markers pulse, so they get a steady 12 Hz refresh.
-            if (animated && (now - _lastDrawUtc).TotalMilliseconds >= 80) changed = true;
-            if (!changed) return false;
-
-            _lastMapRevision = revision;
-            _lastDrawX = player.X;
-            _lastDrawY = player.Y;
-            _lastDrawUtc = now;
-            return true;
-        }
-
-        /// <summary>
-        /// Copies the monster and loot markers into both map overlays.
-        /// </summary>
-        private void ApplyMarkers()
-        {
-            if (_gameService == null) return;
+            bool panel = view == MapOverlayMode.Panel;
+            if (overlay == null || overlay.IsDisposed)
+            {
+                overlay = view.HasValue ? new MapOverlay(MapSettings, view.Value) : new MapOverlay(MapSettings, true);
+                overlay.Bounds = bounds;
+                if (panel) overlay.Moved += OnOverlayMoved;
+            }
+            if (overlay.Bounds != bounds) overlay.Bounds = bounds;
+            overlay.PrepareSurface();
+            overlay.SetWorld(world);
+            var host = _turboRuntime == null ? null : _turboRuntime.Controller;
+            overlay.SetReveal(host == null || !_turboRuntime.AnyEnabled ? null : host.SceneReveal);
             Game.HudSettings hud = HudSettings;
-
-            List<Game.MonsterMarker> monsters = hud.ShowMonsterMarkers
-                ? _gameService.Actors.Monsters
-                : new List<Game.MonsterMarker>();
-            List<Game.LootMarker> loot = hud.ShowLootMarkers
-                ? _gameService.Actors.Loot
-                : new List<Game.LootMarker>();
-
-            if (_mapOverlay != null && !_mapOverlay.IsDisposed)
-                _mapOverlay.SetMarkers(monsters, loot);
-            if (_largeOverlay != null && !_largeOverlay.IsDisposed)
-                _largeOverlay.SetMarkers(monsters, loot);
-
-            List<Game.InteractiveMarker> interactive = _gameService.Actors.Interactive;
-            if (_mapOverlay != null && !_mapOverlay.IsDisposed)
-                _mapOverlay.SetInteractive(interactive);
-            if (_largeOverlay != null && !_largeOverlay.IsDisposed)
-                _largeOverlay.SetInteractive(interactive);
+            overlay.SetMarkers(actors != null && hud.ShowMonsterMarkers ? actors.Monsters : NoMonsters,
+                               actors != null && hud.ShowLootMarkers ? actors.Loot : NoLoot);
+            overlay.SetInteractive(actors == null ? NoObjects : actors.Interactive);
+            overlay.UpdateContent(polygons, player, true, "");
+            if (!string.IsNullOrEmpty(overlay.LastError)) HideOverlay(overlay);
+            else if (!overlay.Visible) overlay.Show();
+            if (panel) overlay.ApplyClickThrough(MapSettings.PanelLocked);
+            if (!string.IsNullOrEmpty(overlay.LastError) && overlay.LastError != _lastOverlayError)
+            {
+                _lastOverlayError = overlay.LastError;
+                Log("Карта: " + overlay.LastError);
+            }
         }
 
         /// <summary>
@@ -756,13 +818,14 @@ namespace SuperD3Hud
             if (_hudOverlay == null || _hudOverlay.IsDisposed)
             {
                 _hudOverlay = new Game.HudOverlay(settings);
-                _hudOverlay.Show();
             }
 
             if (_hudOverlay.Bounds != client) _hudOverlay.Bounds = client;
             _hudOverlay.SuppressSkillCooldowns = _turboRuntime != null && _turboRuntime.IsPluginEnabled("OriginalSkillBarPlugin");
-            _hudOverlay.Visible = true;
+            _hudOverlay.PrepareSurface();
             _hudOverlay.UpdateContent(buffs, skills, inventory, actors);
+            if (!string.IsNullOrEmpty(_hudOverlay.LastError)) HideHud();
+            else if (!_hudOverlay.Visible) _hudOverlay.Show();
 
             PersistCooldownDescriptor();
 
@@ -795,7 +858,8 @@ namespace SuperD3Hud
                 settings.CooldownStartDescriptor + ").");
         }
 
-        private void HideHud()        {
+        private void HideHud()
+        {
             if (_hudOverlay == null || _hudOverlay.IsDisposed) return;
             try { _hudOverlay.Visible = false; }
             catch { }
@@ -805,13 +869,16 @@ namespace SuperD3Hud
         /// Feeds the local plugins with the current state and paints them over
         /// the game window.
         /// </summary>
-        private void TickPlugins(List<MapPolygon> polygons, MapPoint player, bool hasPlayer)
+        private void TickPlugins(List<MapPolygon> polygons, MapPoint player, int frameWorld, Rectangle client)
         {
             if (_pluginRuntime == null) return;
 
             int scenes = 0, cells = 0, world = 0;
             if (_mapService != null) _mapService.GetSummary(out scenes, out cells, out world);
 
+            bool hasPlayer = frameWorld != 0;
+            if (world != frameWorld) scenes = cells = 0;
+            world = frameWorld;
             bool gameRunning = InputSender.IsGameRunning();
             Game.ActorSnapshot actors;
             Game.BuffSnapshot buffs;
@@ -827,34 +894,18 @@ namespace SuperD3Hud
                 inventory = new Game.InventorySnapshot();
             }
 
+            if (!hasPlayer || actors.WorldId != world) actors = new Game.ActorSnapshot();
             _pluginRuntime.Tick(gameRunning, _mapService != null && _mapService.BuildSupported,
                                 scenes, cells, hasPlayer, player.X, player.Y, world, "",
                                 actors.Monsters, actors.Loot, buffs.Buffs, skills.Skills,
                                 skills.Health, inventory.UsedSlots, inventory.TotalSlots);
 
-            Rectangle client;
-            bool haveClient = InputSender.TryGetGameClientRect(out client);
-
             if (_turboRuntime != null)
             {
                 try
                 {
-                    _turboRuntime.Tick(_gameService, InputSender.IsGameForeground(),
-                                       haveClient ? client.X : 0,
-                                       haveClient ? client.Y : 0,
-                                       haveClient ? client.Width : 0,
-                                       haveClient ? client.Height : 0,
-                                       _largeTracker != null && _largeTracker.Visible,
-                                       (float)MapSettings.LargeScale);
-                    // The plugins draw in world space, so they get the smooth
-                    // position as well; otherwise every circle jumps once per
-                    // actor poll.
-                    if (_gameService != null && _gameService.PlayerKnown)
-                    {
-                        float px, py;
-                        _gameService.GetSmoothPlayer(out px, out py);
-                        _turboRuntime.SetPlayerPosition(px, py);
-                    }
+                    _turboRuntime.TickFrame(_gameService, _activeFrame, client, _largeTracker.Visible,
+                        MapSettings, player, world, polygons, scenes, cells);
                 }
                 catch (Exception ex)
                 {
@@ -869,7 +920,7 @@ namespace SuperD3Hud
                 return;
             }
 
-            if (!haveClient)
+            if (!_activeFrame)
             {
                 HideOverlay(_pluginOverlay);
                 return;
@@ -879,7 +930,6 @@ namespace SuperD3Hud
             {
                 _pluginOverlay = new Plugins.PluginOverlay(_pluginRuntime);
                 _pluginOverlay.SetTurboRuntime(_turboRuntime);
-                _pluginOverlay.Show();
             }
 
             if (_pluginOverlay.Bounds != client) _pluginOverlay.Bounds = client;
@@ -887,14 +937,16 @@ namespace SuperD3Hud
             // The plugins draw over the game, so there is nothing to draw
             // while another window is in front: the frame is skipped instead
             // of burning the processor.
-            if (!InputSender.IsGameForeground())
+            if (!InputSender.IsGameForeground() || !_gameService.IsCurrentWorld(frameWorld))
             {
                 HideOverlay(_pluginOverlay);
                 return;
             }
 
-            _pluginOverlay.Visible = true;
+            _pluginOverlay.PrepareSurface();
             _pluginOverlay.Redraw();
+            if (!string.IsNullOrEmpty(_pluginOverlay.LastError)) HideOverlay(_pluginOverlay);
+            else if (!_pluginOverlay.Visible) _pluginOverlay.Show();
 
             string error = _pluginOverlay.LastError;
             if (error.Length > 0 && error != _lastOverlayError)
@@ -904,123 +956,16 @@ namespace SuperD3Hud
             }
         }
 
-        /// <summary>Minimap-aligned or floating panel overlay.</summary>
-        private void UpdateSmallOverlay(MapSettings settings, List<MapPolygon> polygons,
-                                        MapPoint player, bool hasPlayer, string status)
-        {
-            if (!settings.ShowMinimap && !settings.ShowPanel)
-            {
-                HideOverlay(_mapOverlay);
-                return;
-            }
-
-            if (_mapOverlay == null || _mapOverlay.IsDisposed)
-            {
-                _mapOverlay = new MapOverlay(settings);
-                _mapOverlay.Moved += OnOverlayMoved;
-                _mapOverlay.Show();
-            }
-            // The overlay never blocks the game: over the native minimap it is
-            // always click-through, in the panel mode it follows the setting.
-            _mapOverlay.ApplyClickThrough(settings.ShowMinimap || settings.PanelLocked);
-
-            Rectangle minimap;
-            bool hasMinimap = MapOverlay.TryGetMinimapRect(out minimap);
-
-            if (_largeTracker != null && _largeTracker.Visible)
-            {
-                // When the full-screen map is open, the game hides its own minimap,
-                // so the overlay minimap must be hidden as well.
-                _mapOverlay.Visible = false;
-                return;
-            }
-
-            if (settings.ShowMinimap && hasMinimap)
-            {
-                _mapOverlay.Bounds = minimap;
-                // Over the native minimap the overlay is only visible while the
-                // game is in the foreground; the separate panel keeps working.
-                if (!InputSender.IsGameForeground())
-                {
-                    HideOverlay(_mapOverlay);
-                    return;
-                }
-                _mapOverlay.Visible = true;
-            }
-            else if (settings.ShowPanel)
-            {
-                int size = Math.Max(120, settings.PanelSize);
-                int x = settings.PanelX >= 0 ? settings.PanelX : 40;
-                int y = settings.PanelY >= 0 ? settings.PanelY : 40;
-                _mapOverlay.Bounds = new Rectangle(x, y, size, size);
-                _mapOverlay.Visible = true;
-            }
-            else
-            {
-                _mapOverlay.Visible = false;
-            }
-
-            _mapOverlay.UpdateContent(polygons, player, hasPlayer, status);
-
-            string overlayError = _mapOverlay.LastError;
-            if (overlayError != _lastOverlayError)
-            {
-                _lastOverlayError = overlayError;
-                if (overlayError.Length > 0) Log("Наложение карты: " + overlayError);
-            }
-        }
-
-        /// <summary>
-        /// Full-screen overlay for the map that opens with M. The game does not
-        /// publish the state of that map, so it is mirrored from the map key.
-        /// </summary>
-        private void UpdateLargeOverlay(MapSettings settings, List<MapPolygon> polygons,
-                                        MapPoint player, bool hasPlayer)
-        {
-            // The tracker is polled once per tick in TickMap. It keeps running
-            // even when the large overlay is off: the minimap overlay and the
-            // plugins still have to know that the game's map is open.
-            if (!settings.ShowLargeMap)
-            {
-                HideOverlay(_largeOverlay);
-                return;
-            }
-
-            Rectangle client;
-            if (!_largeTracker.Visible || !InputSender.TryGetGameClientRect(out client))
-            {
-                HideOverlay(_largeOverlay);
-                return;
-            }
-
-            if (_largeOverlay == null || _largeOverlay.IsDisposed)
-            {
-                _largeOverlay = new MapOverlay(settings, true);
-                _largeOverlay.Show();
-            }
-
-            if (_largeOverlay.Bounds != client) _largeOverlay.Bounds = client;
-            _largeOverlay.Visible = true;
-            _largeOverlay.UpdateContent(polygons, player, hasPlayer, "");
-
-            string error = _largeOverlay.LastError;
-            if (error.Length > 0 && error != _lastOverlayError)
-            {
-                _lastOverlayError = error;
-                Log("Большая карта: " + error);
-            }
-        }
-
         private static void HideOverlay(MapOverlay overlay)
         {
-            if (overlay == null || overlay.IsDisposed) return;
+            if (overlay == null || overlay.IsDisposed || !overlay.Visible) return;
             try { overlay.Visible = false; }
             catch { }
         }
 
         private static void HideOverlay(Plugins.PluginOverlay overlay)
         {
-            if (overlay == null || overlay.IsDisposed) return;
+            if (overlay == null || overlay.IsDisposed || !overlay.Visible) return;
             try { overlay.Visible = false; }
             catch { }
         }
@@ -1040,12 +985,12 @@ namespace SuperD3Hud
         /// </summary>
         private void OnOverlayMoved(object sender, EventArgs e)
         {
-            if (_mapOverlay == null || _mapOverlay.IsDisposed) return;
+            if (_panelOverlay == null || _panelOverlay.IsDisposed || !_panelOverlay.Visible) return;
             MapSettings settings = MapSettings;
-            if (!settings.ShowPanel) return;
-            if (settings.PanelX == _mapOverlay.Left && settings.PanelY == _mapOverlay.Top) return;
-            settings.PanelX = _mapOverlay.Left;
-            settings.PanelY = _mapOverlay.Top;
+            if (!settings.ShowPanel || settings.PanelLocked) return;
+            if (settings.PanelX == _panelOverlay.Left && settings.PanelY == _panelOverlay.Top) return;
+            settings.PanelX = _panelOverlay.Left;
+            settings.PanelY = _panelOverlay.Top;
             try { AppPaths.Settings.Save(); }
             catch { }
         }
@@ -1075,7 +1020,11 @@ namespace SuperD3Hud
             }
 
             if (key == "dashboard" && _dashboardPage != null) _dashboardPage.RefreshAll();
-            if (key == "plugins" && _pluginsPage != null) _pluginsPage.RefreshList();
+            if (key == "plugins" && _pluginsPage != null)
+            {
+                _pluginsPage.RefreshList();
+                _pluginsPage.RefreshTurbo();
+            }
             if (key == "macros" && _macrosPage != null) _macrosPage.RefreshData();
             if (key == "profiles" && _profilesPage != null) _profilesPage.RefreshList();
             if (key == "hud" && _hudPage != null) _hudPage.Reload();
@@ -1112,7 +1061,7 @@ namespace SuperD3Hud
         }
 
         /// <summary>
-        /// Writes a line to logspp.log and shows it in the UI. Safe to call
+        /// Writes a line to logs\app.log and shows it in the UI. Safe to call
         /// from any thread: the file write goes to a background writer and the
         /// LogLine event is raised only on the UI thread (see DrainPendingLog).
         /// </summary>
@@ -1160,6 +1109,7 @@ namespace SuperD3Hud
                     RaiseLogLine(line);
                 }
 
+                if (_macrosPage != null) _macrosPage.FlushLogLines();
                 if (_pauseUiDirty)
                 {
                     _pauseUiDirty = false;
@@ -1373,6 +1323,12 @@ namespace SuperD3Hud
                     try { _mapOverlay.Dispose(); } catch { }
                     _mapOverlay = null;
                 }
+                if (_panelOverlay != null && !_panelOverlay.IsDisposed)
+                {
+                    _panelOverlay.Moved -= OnOverlayMoved;
+                    _panelOverlay.Dispose();
+                    _panelOverlay = null;
+                }
                 if (_largeOverlay != null && !_largeOverlay.IsDisposed)
                 {
                     try { _largeOverlay.Close(); } catch { }
@@ -1516,6 +1472,7 @@ namespace SuperD3Hud
             try
             {
                 AppPaths.Initialize(true);
+                AppLogFile.UseTestLog = true;
                 // Render mode: no tray, hotkeys, keyboard hook or reader threads.
                 Program.IsRenderMode = true;
                 using (MainForm form = new MainForm())
@@ -1570,8 +1527,15 @@ namespace SuperD3Hud
 
                     // 5. The box is capped so a flood cannot grow it without bound.
                     string filler = new string('x', 200);
-                    for (int i = 0; i < 600; i++) form.Log("[log-thread-test] fill " + filler);
+                    Thread burst = new Thread(delegate()
+                    {
+                        for (int i = 0; i < 600; i++) form.Log("[log-thread-test] fill " + i + " " + filler);
+                    });
+                    burst.IsBackground = true;
+                    burst.Start();
+                    if (!burst.Join(1000)) { failures++; Console.WriteLine("FAIL burst blocked"); }
                     form.DrainAllForTest();
+                    if (!box.Text.Contains("fill 599 ")) { failures++; Console.WriteLine("FAIL latest log line lost"); }
                     if (box.TextLength > MacrosPage.MaxLogChars) { failures++; Console.WriteLine("FAIL log box not capped: " + box.TextLength); }
                     else Console.WriteLine("ok   log box capped at " + box.TextLength + " chars");
 
@@ -1624,12 +1588,14 @@ namespace SuperD3Hud
         private static long _enqueued;
         private static long _processed;
 
+        internal static bool UseTestLog;
         internal static string PathForTest { get { return LogPath(); } }
 
         private static string LogPath()
         {
             string root = AppPaths.AppRoot;
             if (string.IsNullOrEmpty(root)) root = AppDomain.CurrentDomain.BaseDirectory;
+            if (UseTestLog) return System.IO.Path.Combine(root, "logs", "test", "log-thread-test.log");
             return System.IO.Path.Combine(root, System.IO.Path.Combine("logs", "app.log"));
         }
 

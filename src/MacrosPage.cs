@@ -62,7 +62,7 @@ namespace SuperD3Hud
             BackColor = Ui.Bg;
             Padding = new Padding(24, 18, 24, 18);
             Build();
-            _main.LogLine += AppendLog;
+            _main.LogLine += QueueLogLine;
             RefreshData();
             VisibleChanged += delegate { if (Visible) LayoutPage(); };
         }
@@ -967,7 +967,9 @@ namespace SuperD3Hud
 
         internal TextBox LogBoxForTest { get { return _logBox; } }
 
-        public void AppendLog(string text)
+        private readonly System.Text.StringBuilder _bufferedLog = new System.Text.StringBuilder();
+
+        private void QueueLogLine(string text)
         {
             if (_logBox == null) return;
 
@@ -979,8 +981,23 @@ namespace SuperD3Hud
             // thread until a handle exists - so the thread id is compared.
             if (!_main.IsUiThread) return;
 
-            string line = DateTime.Now.ToString("HH:mm:ss") + "  " + text;
-            _logBox.AppendText(line + Environment.NewLine);
+            _bufferedLog.Append(DateTime.Now.ToString("HH:mm:ss")).Append("  ").AppendLine(text);
+        }
+
+        public void AppendLog(string text)
+        {
+            QueueLogLine(text);
+            FlushLogLines();
+        }
+
+        // One native TextBox operation per UI drain, even during a burst of
+        // errors while changing worlds. No synchronous cross-thread calls.
+        internal void FlushLogLines()
+        {
+            if (!_main.IsUiThread || _bufferedLog.Length == 0 || _logBox == null || _logBox.IsDisposed) return;
+            string lines = _bufferedLog.ToString();
+            _bufferedLog.Clear();
+            _logBox.AppendText(lines);
 
             // A failing plugin can log every frame; without a cap the box grows
             // without bound and every append gets slower (EM_REPLACESEL on a

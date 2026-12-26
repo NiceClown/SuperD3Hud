@@ -12,12 +12,13 @@ $outDir = Join-Path $root '..\bin'
 $out = Join-Path $outDir 'Turbo.Plugins.Default.dll'
 $api = Join-Path $outDir 'Turbo.Plugins.dll'
 
+. (Join-Path $root 'paths.ps1')
+$turboRoot = Get-TurboHudSourceRoot (Split-Path -Parent $root)
 $roslynCsc = Join-Path $outDir 'roslyn\csc.exe'
-if (-not (Test-Path $roslynCsc)) {
-    $roslynCsc = 'D:\ARL\th\TurboHUD_LightningMOD_For_D3\TurboHUD\roslyn\csc.exe'
+if ($env:SUPERD3HUD_TURBOHUD -or -not (Test-Path $roslynCsc)) {
+    $roslynCsc = Join-Path $turboRoot 'roslyn\csc.exe'
 }
-
-$defaultSourceDir = 'D:\ARL\th\TurboHUD_LightningMOD_For_D3\TurboHUD\plugins\Default'
+$defaultSourceDir = Join-Path $turboRoot 'plugins\Default'
 $useFullDefault = (Test-Path $roslynCsc) -and (Test-Path $defaultSourceDir)
 
 if ($Clean -and (Test-Path $out)) { Remove-Item $out -Force }
@@ -46,14 +47,18 @@ if ($useFullDefault) {
         ('/r:' + (Join-Path $outDir 'SharpDX.Mathematics.dll')),
         ('/r:' + (Join-Path $outDir 'SharpDX.DirectInput.dll'))
     )
-    $lines += $sources
+    $lines = foreach ($line in $lines) {
+        if ($line -match '^(/(?:out|r):)(.+)$') { $Matches[1] + '"' + $Matches[2] + '"' }
+        else { $line }
+    }
+    $lines += foreach ($file in $sources) { '"' + $file + '"' }
     Set-Content $rsp $lines -Encoding UTF8
     $output = & $roslynCsc ("@" + $rsp) 2>&1
     $code = $LASTEXITCODE
     Remove-Item $rsp -Force -ErrorAction SilentlyContinue
     if ($code -ne 0) {
-        Write-Host "Roslyn failed, falling back to minimal BasePlugin..."
-        $useFullDefault = $false
+        foreach ($line in $output) { Write-Host $line }
+        throw "Default plugin compilation failed (Roslyn exit code $code)."
     }
 }
 

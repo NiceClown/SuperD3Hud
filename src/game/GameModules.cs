@@ -17,10 +17,22 @@ namespace SuperD3Hud.Game
         public float Y;
         public float Health;
         public float MaxHealth;
+        public bool MaxHealthKnown;
         /// <summary>Champion, rare elite, unique or rift guardian.</summary>
         public bool IsElite;
         /// <summary>Rift guardian or an explicitly marked boss.</summary>
         public bool IsBoss;
+        public bool IsGuardian;
+        public string BossCaption
+        {
+            get
+            {
+                string name = string.IsNullOrEmpty(Label) ? "Босс" : Label;
+                return MaxHealthKnown && MaxHealth > 0f
+                    ? name + "  " + Math.Ceiling(100d * Health / MaxHealth).ToString("0") + "%"
+                    : name;
+            }
+        }
         /// <summary>Short human readable label, e.g. "Элита" or "Босс".</summary>
         public string Label = "";
         /// <summary>Monster affixes (e.g. Arcane, Waller, Molten) as MonsterAffix enum uint values.</summary>
@@ -77,6 +89,11 @@ namespace SuperD3Hud.Game
         public float PlayerX;
         public float PlayerY;
         public List<MonsterMarker> Monsters = new List<MonsterMarker>();
+        /// <summary>The actor collector puts living bosses first, nearest first within that group.</summary>
+        public MonsterMarker NearestBoss
+        {
+            get { return Monsters.Count > 0 && Monsters[0].IsBoss ? Monsters[0] : null; }
+        }
         public List<LootMarker> Loot = new List<LootMarker>();
         /// <summary>The other players of the group, if any.</summary>
         public List<PartyMember> PartyMembers = new List<PartyMember>();

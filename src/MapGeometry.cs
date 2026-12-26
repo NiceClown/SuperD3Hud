@@ -84,6 +84,24 @@ namespace SuperD3Hud
             rz = (float)(z + qw * tz + (qx * ty - qy * tx));
         }
 
+        // Each capture produces new objects. Keep the old immutable list when
+        // the actual floor is unchanged, including after re-reading the assets.
+        internal static bool SameFloor(List<MapPolygon> left, List<MapPolygon> right)
+        {
+            if (ReferenceEquals(left, right)) return true;
+            if (left == null || right == null || left.Count != right.Count) return false;
+            for (int i = 0; i < left.Count; i++)
+            {
+                MapPolygon a = left[i], b = right[i];
+                if (a.CachedFootprint != b.CachedFootprint || a.Approximate != b.Approximate ||
+                    a.Points.Length != b.Points.Length) return false;
+                for (int j = 0; j < a.Points.Length; j++)
+                    if (a.Points[j].X != b.Points[j].X || a.Points[j].Y != b.Points[j].Y)
+                        return false;
+            }
+            return true;
+        }
+
         /// <summary>
         /// Builds the polygons of every walkable cell of the current world.
         /// </summary>
@@ -102,8 +120,10 @@ namespace SuperD3Hud
             if (sceneCountByWorld.Count == 0) return polygons;
 
             int targetWorld = -1;
-            if (snapshot.PlayerWorldId != 0 && sceneCountByWorld.ContainsKey(snapshot.PlayerWorldId))
+            if (snapshot.PlayerWorldId != 0)
             {
+                // The player can enter a new floor before the scene list catches up.
+                if (!sceneCountByWorld.ContainsKey(snapshot.PlayerWorldId)) return polygons;
                 targetWorld = snapshot.PlayerWorldId;
             }
             else if (sceneCountByWorld.Count == 1)
@@ -115,6 +135,8 @@ namespace SuperD3Hud
                 // When player world is unknown and multiple worlds are present, the world is unstable.
                 return polygons;
             }
+
+            if (targetWorld == 0 || targetWorld == -1) return polygons;
 
             Dictionary<int, SceneAsset> assets = new Dictionary<int, SceneAsset>();
             foreach (SceneAsset asset in snapshot.Assets) assets[asset.SceneSno] = asset;
@@ -323,6 +345,7 @@ namespace SuperD3Hud
 
             int world = BitConverter.ToInt32(data, ActorWorldIdOffset);
             if (snapshot != null) snapshot.PlayerWorldId = world;
+            if (world == 0 || world == -1) return false;
 
             float fx = BitConverter.ToSingle(data, ActorPositionOffset);
             float fy = BitConverter.ToSingle(data, ActorPositionOffset + 4);

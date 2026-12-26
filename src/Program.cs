@@ -11,7 +11,7 @@ namespace SuperD3Hud
 {
     public static class Program
     {
-        public const string Version = "1.8.0";
+        public const string Version = ReleaseInfo.Version;
 
         internal static bool IsRenderMode;
         internal static string StartupPage;
@@ -29,6 +29,11 @@ namespace SuperD3Hud
 
             if (args != null && args.Length > 0 && string.Equals(args[0], "--selftest", StringComparison.OrdinalIgnoreCase))
                 return SelfTest();
+            if (args != null && args.Length > 0 && string.Equals(args[0], "--log-thread-test", StringComparison.OrdinalIgnoreCase))
+            {
+                try { AttachConsole(-1); } catch { }
+                return MainForm.RunLogThreadTest();
+            }
             if (args != null && args.Length > 0 && string.Equals(args[0], "--render", StringComparison.OrdinalIgnoreCase))
                 return Render(args.Length > 1 ? args[1] : null);
             if (args != null && args.Length > 0 && string.Equals(args[0], "--functional", StringComparison.OrdinalIgnoreCase))
@@ -387,12 +392,16 @@ namespace SuperD3Hud
             boss.Y = 0;
             boss.IsElite = true;
             boss.IsBoss = true;
-            boss.Label = "Босс";
+            boss.Label = "Страж портала";
+            boss.IsGuardian = true;
+            boss.Health = 640f;
+            boss.MaxHealth = 1000f;
+            boss.MaxHealthKnown = true;
             boss.Affixes.Add(3830498332u);
             boss.AffixNames.Add("Джаггернаут");
             boss.Affixes.Add(4172983340u);
             boss.AffixNames.Add("Осквернитель");
-            monsters.Add(boss);
+            monsters.Insert(0, boss);
 
             loot.Add(MakeLoot(1, "Легендарка", 0, false, -24, -24));
             loot.Add(MakeLoot(2, "Древний", 1, false, 28, -22));
@@ -684,7 +693,11 @@ namespace SuperD3Hud
                             }
                         }
                     };
+                    runtime.Context.WorldId = 42;
+                    runtime.Context.WindowForeground = true;
+                    runtime.Context.MapAvailable = true;
                     runtime.Context.Revision++;
+                    runtime.CollectFrame(600);
 
                     int painted = 0;
                     using (System.Drawing.Bitmap bitmap = new System.Drawing.Bitmap(800, 600))
@@ -704,6 +717,12 @@ namespace SuperD3Hud
                         }
                     }
 
+                    foreach (TurboHud.TurboPluginEntry entry in list)
+                    {
+                        if (!entry.Compiled || !entry.HasProblem) continue;
+                        Console.WriteLine("FAIL  " + entry.ClassName + " " + entry.Error + " " + entry.RuntimeStatus);
+                        failures++;
+                    }
                     Console.WriteLine("Painted samples: " + painted);
                     if (painted == 0)
                     {

@@ -106,8 +106,8 @@ namespace SuperD3Hud.Game
             LargeMapKey = ini.GetInt("overlay", "LargeMapKey", LargeMapKey);
             WaypointKey = ini.GetInt("overlay", "WaypointKey", WaypointKey);
 
-            if (LargeMapKey <= 0) LargeMapKey = 0x09;
-            if (WaypointKey <= 0) WaypointKey = 0x4D;
+            if (LargeMapKey <= 0 || LargeMapKey > 255) LargeMapKey = 0x09;
+            if (WaypointKey <= 0 || WaypointKey > 255) WaypointKey = 0x4D;
 
             if (Opacity < 0) Opacity = 0;
             if (Opacity > 255) Opacity = 255;
@@ -147,7 +147,8 @@ namespace SuperD3Hud.Game
             string raw = ini.Get(section, key, "");
             double value;
             if (!string.IsNullOrEmpty(raw) &&
-                double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out value))
+                double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out value) &&
+                value >= int.MinValue && value <= int.MaxValue)
                 return value;
             return fallback;
         }

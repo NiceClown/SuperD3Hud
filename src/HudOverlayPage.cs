@@ -241,8 +241,8 @@ namespace SuperD3Hud
             TableLayoutPanel card = Ui.Card("Клавиши карт", out stack);
 
             Ui.Row(stack, Ui.Hint(
-                "Большая карта в Diablo III открывается клавишей Tab, а карта врат странствий — M. " +
-                "Наложение показывается только на большой карте."));
+                "Укажите клавиши из настроек Diablo III. По умолчанию Tab открывает большую карту, " +
+                "а M — карту врат. Выберите способ распознавания на странице «Карта»."));
 
             TableLayoutPanel grid = new TableLayoutPanel();
             grid.ColumnCount = 4;
@@ -436,7 +436,7 @@ namespace SuperD3Hud
         }
 
         /// <summary>Turns a virtual key back into a short readable name.</summary>
-        private static string KeyName(int virtualKey)
+        internal static string KeyName(int virtualKey)
         {
             if (virtualKey <= 0) return "";
             if (virtualKey == 0x09) return "TAB";

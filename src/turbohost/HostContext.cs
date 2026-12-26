@@ -110,6 +110,11 @@ namespace SuperD3Hud.TurboHost
             bool fresh = !ReferenceEquals(snapshot, previous);
             if (fresh)
             {
+                if (previous == null || previous.WorldId != snapshot.WorldId)
+                {
+                    _monsterCur.Clear();
+                    _monsterCurAt = DateTime.MinValue;
+                }
                 _monsterPrev.Clear();
                 foreach (KeyValuePair<int, PointF> kv in _monsterCur) _monsterPrev[kv.Key] = kv.Value;
                 _monsterCur.Clear();
@@ -156,6 +161,7 @@ namespace SuperD3Hud.TurboHost
         public bool LargeMapOpen { get; set; }
         /// <summary>User scale factor of the large full-screen map.</summary>
         public float LargeMapScale { get; set; }
+        internal MapProjection? Projection { get; set; }
         /// <summary>Pixels per world unit used by the linear projection.</summary>
         public float WorldToScreenScale { get; set; }
 
@@ -199,6 +205,7 @@ namespace SuperD3Hud.TurboHost
             WindowY = windowY;
             WindowWidth = windowWidth;
             WindowHeight = windowHeight;
+            Projection = null;
             LargeMapOpen = largeMapOpen;
             LargeMapScale = largeMapScale > 0.01f ? largeMapScale : 1f;
             WorldToScreenScale = windowHeight <= 0 ? 0f : windowHeight / 90f;

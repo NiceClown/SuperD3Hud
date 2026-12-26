@@ -28,8 +28,6 @@ namespace SuperD3Hud.Game
 
         private const int ULW_ALPHA = 0x00000002;
         private const int AC_SRC_ALPHA = 0x00000001;
-        private const int SWP_NOACTIVATE = 0x0010;
-        private const int SWP_SHOWWINDOW = 0x0040;
         private const int DIB_RGB_COLORS = 0;
 
         private const double ReadyFlashDurationSec = 0.350;
@@ -40,9 +38,6 @@ namespace SuperD3Hud.Game
             IntPtr hWnd, IntPtr hdcDst, ref POINT pptDst, ref SIZE psize,
             IntPtr hdcSrc, ref POINT pptSrc, int crKey, ref BLENDFUNCTION pblend, int dwFlags);
 
-        [DllImport("user32.dll")]
-        private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter,
-            int x, int y, int cx, int cy, int uFlags);
 
         [DllImport("user32.dll")]
         private static extern IntPtr GetDC(IntPtr hWnd);
@@ -163,6 +158,14 @@ namespace SuperD3Hud.Game
             SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint |
                      ControlStyles.AllPaintingInWmPaint | ControlStyles.ResizeRedraw, true);
         }
+
+        internal void PrepareSurface()
+        {
+            if (!IsHandleCreated) CreateHandle();
+            if (!Visible || ClientSize.Width != _surfaceWidth || ClientSize.Height != _surfaceHeight) _hasRendered = false;
+        }
+
+        protected override bool ShowWithoutActivation { get { return true; } }
 
         protected override CreateParams CreateParams
         {
@@ -1102,8 +1105,6 @@ namespace SuperD3Hud.Game
             if (screenDc == IntPtr.Zero) return false;
             try
             {
-                SetWindowPos(Handle, new IntPtr(-1), Left, Top, width, height,
-                    SWP_NOACTIVATE | SWP_SHOWWINDOW);
 
                 POINT dst = new POINT();
                 dst.X = Left;

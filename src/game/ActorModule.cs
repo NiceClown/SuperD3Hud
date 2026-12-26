@@ -24,51 +24,15 @@ namespace SuperD3Hud.Game
         /// <summary>Ancient rank above this value is treated as corrupted data.</summary>
         private const uint MaxAncientRank = 2u;
 
-        /// <summary>
-        /// Rift guardian SNOs. A monster with one of these ids is a boss even
-        /// when the game did not flag its rarity as boss.
-        /// </summary>
-        private static readonly HashSet<int> GuardianSnos = CreateGuardianSnos();
         private static readonly Dictionary<int, uint> PowerToAffix = CreatePowerToAffix();
         private static readonly Dictionary<uint, string> AffixRussianNames = CreateAffixRussianNames();
-        private static readonly uint[] DeterministicAffixPool = new uint[]
-        {
-            2625377780u, // Arcane
-            4172983340u, // Desecrator
-            2542537664u, // Electrified
-            3775118u,    // Fast
-            4131130388u, // Frozen
-            3830498332u, // Juggernaut
-            106438735u,  // Molten
-            106654229u,  // Mortar
-            3569101591u, // Shielding
-            458872904u,  // Vortex
-            481181063u,  // Waller
-            1156956365u, // Wormhole
-            2961013602u, // Plagued
-            394214687u,  // Illusionist
-            1886876669u, // FrozenPulse
-            4244410831u, // Thunderstorm
-            3855260060u, // FireChains
-            4267280439u  // Jailer
-        };
-
-        private ActorSnapshot _snapshot;
+        private volatile ActorSnapshot _snapshot;
         private int _lastTrackedWorldId = -1;
-        private int _specialArea = 0;
-        private double _riftProgress = 0d;
-        private int _lastMonsterCount = 0;
+        private int _guardianHold;
         private readonly DamageTracker _damage = new DamageTracker();
         // Where the interactive objects were the last time they were read, to
         // tell a standing pylon from a walking companion.
         private readonly Dictionary<int, MapPoint> _lastInteractive = new Dictionary<int, MapPoint>();
-        // The interactive objects that were already there, and the one that
-        // appeared after the guardian of the rift died: that is the exit.
-        private readonly HashSet<int> _knownInteractive = new HashSet<int>();
-        private int _exitActorId = 0;
-        private bool _guardianSeen;
-        private bool _guardianGone;
-
         // Item names and set membership come from the game's balance table.
         // The instance is created lazily, because it needs a live reader.
         private ItemDefinitions _definitions;
@@ -80,7 +44,8 @@ namespace SuperD3Hud.Game
         {
             get
             {
-                if (_snapshot != null) return _snapshot;
+                ActorSnapshot current = _snapshot;
+                if (current != null) return current;
 
                 ActorSnapshot empty = new ActorSnapshot();
                 empty.Status = "Мир не определён";
@@ -98,12 +63,16 @@ namespace SuperD3Hud.Game
         {
             try
             {
-                if (reader == null)
-                    throw new ArgumentNullException("reader");
+                if (worldId != _lastTrackedWorldId)
+                {
+                    Reset();
+                    _lastTrackedWorldId = worldId;
+                }
+                if (reader == null) throw new ArgumentNullException("reader");
 
                 // Without a world id the actor list cannot be filtered, and an
                 // unfiltered list would mix monsters from every loaded level.
-                if (worldId <= 0)
+                if (worldId == 0 || worldId == -1)
                 {
                     ActorSnapshot unknown = CreateEmpty(worldId);
                     unknown.Status = "Мир не определён";
@@ -115,6 +84,11 @@ namespace SuperD3Hud.Game
 
                 ActorRecord player;
                 bool hasPlayer = reader.TryReadLocalPlayer(out player);
+                if (hasPlayer && player.WorldId != worldId)
+                {
+                    Reset();
+                    return CreateEmpty(worldId);
+                }
                 float playerX = hasPlayer ? player.X : 0f;
                 float playerY = hasPlayer ? player.Y : 0f;
                 bool hasPlayerPosition = hasPlayer && ValidPosition(playerX, playerY);
@@ -129,6 +103,7 @@ namespace SuperD3Hud.Game
                 };
                 uint?[] monsterVals = new uint?[4];
 
+                bool hasGuardian = false;
                 List<MonsterCandidate> candidates = new List<MonsterCandidate>();
                 for (int i = 0; i < actors.Count; i++)
                 {
@@ -137,66 +112,32 @@ namespace SuperD3Hud.Game
                     if (record.WorldId != worldId) continue;
                     if (!ValidPosition(record.X, record.Y)) continue;
 
-                    bool boss = record.Rarity == (int)MonsterRarity.Boss
-                                || GuardianSnos.Contains(record.Sno);
-                    bool elite = IsEliteRarity(record.Rarity);
-
-                    float? health;
-                    float? healthMax = null;
+                    uint? team;
+                    float? health, healthMax;
                     if (attrTable != null)
                     {
                         if (!reader.TryReadAttributes(attrTable, record.GroupId, monsterKeys, monsterVals))
                             continue;
-                        if (monsterVals[0].HasValue && monsterVals[0].Value > 0u)
-                            continue;
-
+                        if (monsterVals[0].GetValueOrDefault() != 0) continue;
                         health = GameReader.DecodeHealth(monsterVals[1]);
-                        if (!health.HasValue || health.Value < 1.0f) continue;
-
-                        if (monsterVals[2].HasValue)
-                        {
-                            // TeamID 10 = hostile monster; skip neutral town NPCs (1) and allies/pets (2).
-                            if (monsterVals[2].Value != 10u) continue;
-                        }
-                        else if (!boss && !elite && health.Value < 10.0f)
-                        {
-                            // Skip 0.001..9 HP invisible script triggers and props without a TeamID.
-                            continue;
-                        }
-
+                        team = monsterVals[2];
                         healthMax = GameReader.DecodeHealth(monsterVals[3]);
                     }
                     else
                     {
                         if (reader.IsDeleted(record.GroupId)) continue;
                         health = reader.ReadHealth(record.GroupId);
-                        if (!health.HasValue || health.Value < 1.0f) continue;
+                        team = reader.TryReadAttribute(record.GroupId, AttributeKeys.TeamId);
+                        healthMax = GameReader.DecodeHealth(reader.TryReadAttribute(record.GroupId, AttributeKeys.HealthMax));
                     }
-
-                    MonsterMarker marker = new MonsterMarker();
-                    marker.Id = record.Id;
-                    marker.Sno = record.Sno;
-                    marker.Rarity = record.Rarity;
-                    marker.X = record.X;
-                    marker.Y = record.Y;
-                    marker.Health = health.Value;
-                    marker.MaxHealth = (healthMax.HasValue && healthMax.Value > health.Value)
-                        ? healthMax.Value
-                        : health.Value;
-                    marker.IsElite = elite;
-                    marker.IsBoss = boss;
-                    if (boss) marker.Label = "Босс";
-                    else if (elite) marker.Label = "Элита";
-                    else marker.Label = "";
-
-                    if (elite || boss)
-                    {
-                        AssignAffixes(reader, record, marker);
-                    }
+                    MonsterMarker marker = BossCatalog.MakeMarker(record, worldId, team, health, healthMax, _snapshot);
+                    if (marker == null) continue;
+                    if (marker.IsGuardian) hasGuardian = true;
+                    if (marker.IsElite) AssignAffixes(reader, record, marker);
 
                     MonsterCandidate candidate = new MonsterCandidate();
                     candidate.Marker = marker;
-                    candidate.Priority = (boss || elite) ? 0 : 1;
+                    candidate.Priority = marker.IsBoss ? 0 : marker.IsElite ? 1 : 2;
                     candidate.Distance = hasPlayerPosition
                         ? DistanceSquared(record.X, record.Y, playerX, playerY)
                         : 0d;
@@ -224,43 +165,12 @@ namespace SuperD3Hud.Game
                 if (includeLoot)
                     ReadLoot(reader, actors, worldId, loot);
 
-                // The guardian of a rift is a boss with a special id. It is
-                // looked for before the objects of the level are collected:
-                // the exit of the rift appears exactly when it dies.
-                int currentSpecialArea = 0;
-                bool hasGuardian = false;
-                for (int i = 0; i < actors.Count; i++)
-                {
-                    ActorRecord r = actors[i];
-                    if (r.WorldId != worldId) continue;
-                    if (GuardianSnos.Contains(r.Sno))
-                    {
-                        hasGuardian = true;
-                        currentSpecialArea = 2; // Greater Rift
-                    }
-                }
-
-                if (worldId != _lastTrackedWorldId)
-                {
-                    _lastTrackedWorldId = worldId;
-                    _riftProgress = 0d;
-                    _lastMonsterCount = candidates.Count;
-                    _specialArea = currentSpecialArea;
-                    _guardianSeen = false;
-                    _guardianGone = false;
-                    _exitActorId = 0;
-                    _knownInteractive.Clear();
-                }
-
-                if (hasGuardian)
-                {
-                    _guardianSeen = true;
-                    _guardianGone = false;
-                }
-                else if (_guardianSeen)
-                {
-                    _guardianGone = true;
-                }
+                // Only a validated live guardian establishes a rift. The same
+                // guardian can occur in either tier, so do not infer a Greater Rift.
+                // Give the progress indicator two polls of grace, never the actor.
+                if (hasGuardian) _guardianHold = 3;
+                else if (_guardianHold > 0) _guardianHold--;
+                bool rift = _guardianHold > 0;
 
                 // The other players of the group: every hero in the actor
                 // container that is not the local one.
@@ -285,7 +195,6 @@ namespace SuperD3Hud.Game
                 // pylons of a greater rift, the waypoints. The game keeps them
                 // in the actor container next to the monsters and the loot.
                 List<InteractiveMarker> interactive = new List<InteractiveMarker>();
-                var seenNow = new HashSet<int>();
                 for (int i = 0; i < actors.Count; i++)
                 {
                     ActorRecord record = actors[i];
@@ -310,17 +219,8 @@ namespace SuperD3Hud.Game
                         }
                     }
 
-                    // The exit of a rift appears when the guardian dies. The
-                    // game does not name it in a way we could look up, so it is
-                    // recognised by that: an object that shows up in a rift
-                    // after its guardian was seen and is gone now.
-                    bool isNew = !_knownInteractive.Contains(record.Id);
-                    if (!isExit && _guardianGone && isNew && _exitActorId == 0)
-                    {
-                        _exitActorId = record.Id;
-                        isExit = true;
-                    }
-                    seenNow.Add(record.Id);
+                    // A missing guardian also occurs out of range. Never turn an
+                    // arbitrary new prop (or the last pylon) into an exit.
                     InteractiveMarker marker = new InteractiveMarker();
                     marker.Id = record.Id;
                     marker.Sno = record.Sno;
@@ -338,35 +238,9 @@ namespace SuperD3Hud.Game
                     }
                     interactive.Add(marker);
                 }
-                _knownInteractive.Clear();
-                foreach (int id in seenNow) _knownInteractive.Add(id);
                 _lastInteractive.Clear();
                 for (int i = 0; i < interactive.Count; i++)
                     _lastInteractive[interactive[i].Id] = new MapPoint(interactive[i].X, interactive[i].Y);
-
-                // A rift has nothing but the exit: the pylons of a greater
-                // rift are five, so a single object can only be the way out.
-                if (_exitActorId == 0 && _guardianGone && interactive.Count == 1)
-                {
-                    interactive[0].Kind = "exit";
-                    interactive[0].Name = "Выход";
-                    _exitActorId = interactive[0].Id;
-                }
-
-                if (hasGuardian)
-                {
-                    _riftProgress = 100.0;
-                    _specialArea = 2;
-                }
-                else if (_specialArea > 0)
-                {
-                    if (_lastMonsterCount > 0 && candidates.Count < _lastMonsterCount)
-                    {
-                        int killed = _lastMonsterCount - candidates.Count;
-                        _riftProgress = Math.Min(99.9, _riftProgress + killed * 0.75);
-                    }
-                    _lastMonsterCount = candidates.Count;
-                }
 
                 ActorSnapshot snapshot = new ActorSnapshot();
                 snapshot.WorldId = worldId;
@@ -379,7 +253,7 @@ namespace SuperD3Hud.Game
                 snapshot.Interactive = interactive;
 
                 // The damage meter watches the health of the monsters.
-                _damage.Update(allMonsters, worldId, _specialArea > 0,
+                _damage.Update(allMonsters, worldId, rift,
                                hasPlayerPosition ? playerX : 0f,
                                hasPlayerPosition ? playerY : 0f, party);
                 snapshot.DamageActive = _damage.Active;
@@ -387,26 +261,25 @@ namespace SuperD3Hud.Game
                 snapshot.DamageDps = _damage.Dps;
                 snapshot.DamagePeakDps = _damage.PeakDps;
                 snapshot.DamageEntries = new List<DamageEntry>(_damage.Entries);
-                snapshot.SpecialArea = _specialArea;
-                snapshot.RiftPercentage = _riftProgress;
-                snapshot.CurrentQuestProgress = _riftProgress;
+                snapshot.SpecialArea = rift ? 1 : 0;
+                snapshot.RiftPercentage = rift ? 100d : 0d;
+                snapshot.CurrentQuestProgress = snapshot.RiftPercentage;
                 snapshot.MaxQuestProgress = 100.0;
                 snapshot.Status = BuildStatus(monsters.Count, elites, loot.Count, includeLoot);
-                if (_specialArea > 0)
-                {
-                    string areaName = _specialArea == 2 ? "ВП" : "Нефалемский портал";
-                    snapshot.Status = string.Format("{0}: {1:F1}%, ", areaName, _riftProgress) + snapshot.Status;
-                }
+                if (snapshot.NearestBoss != null)
+                    snapshot.Status = snapshot.NearestBoss.BossCaption + " · " + snapshot.Status;
                 snapshot.CapturedUtc = DateTime.UtcNow;
                 _snapshot = snapshot;
                 return snapshot;
             }
             catch (Exception ex)
             {
-                ActorSnapshot fallback = _snapshot != null
+                ActorSnapshot fallback = _snapshot != null && _snapshot.WorldId == worldId &&
+                    DateTime.UtcNow - _snapshot.CapturedUtc < TimeSpan.FromMilliseconds(400)
                     ? Clone(_snapshot)
                     : CreateEmpty(worldId);
                 fallback.Status = "Ошибка чтения: " + ex.Message;
+                _snapshot = fallback;
                 return fallback;
             }
         }
@@ -415,6 +288,9 @@ namespace SuperD3Hud.Game
         public void Reset()
         {
             _snapshot = null;
+            _lastTrackedWorldId = -1;
+            _lastInteractive.Clear();
+            _guardianHold = 0;
             _damage.Reset();
         }
 
@@ -510,15 +386,6 @@ namespace SuperD3Hud.Game
         // ------------------------------------------------------------------
         // Helpers
         // ------------------------------------------------------------------
-
-        private static bool IsEliteRarity(int rarity)
-        {
-            // RareMinion (3) is a servant of a rare elite, not an elite itself.
-            return rarity == (int)MonsterRarity.Champion
-                || rarity == (int)MonsterRarity.RareElite
-                || rarity == (int)MonsterRarity.Unique
-                || rarity == (int)MonsterRarity.Boss;
-        }
 
         private static bool ValidPosition(float x, float y)
         {
@@ -774,24 +641,6 @@ namespace SuperD3Hud.Game
             map[1156956365u] = "Червоточина";
             map[547833824u] = "Истощение";
             return map;
-        }
-
-        private static HashSet<int> CreateGuardianSnos()
-        {
-            int[] snos = new int[]
-            {
-                343743, 343751, 343759, 343767, 344119, 344389, 345004, 346563,
-                353517, 353535, 353823, 353874, 354050, 354144, 354652, 357917,
-                358208, 358429, 358489, 358614, 359094, 359688, 360281, 360636,
-                426943, 472772, 487291, 487292, 487293, 487294, 487295, 487296,
-                487297, 487298, 487299, 487300, 487301, 487302, 488941, 488942,
-                488943, 488944, 488945, 488946, 488947, 488948, 488949, 488950,
-                488951
-            };
-
-            HashSet<int> set = new HashSet<int>();
-            for (int i = 0; i < snos.Length; i++) set.Add(snos[i]);
-            return set;
         }
 
         /// <summary>A monster plus the keys used for ordering and truncation.</summary>

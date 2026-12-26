@@ -47,7 +47,7 @@ namespace SuperD3Hud.TurboHost
 
         public virtual uint WorldId
         {
-            get { return Context == null || Context.WorldId < 0 ? 0u : (uint)Context.WorldId; }
+            get { return Context == null || Context.WorldId == -1 ? 0u : unchecked((uint)Context.WorldId); }
         }
 
         public virtual uint WorldSno { get { return WorldId; } }
@@ -183,7 +183,12 @@ namespace SuperD3Hud.TurboHost
 
         public override IWorldCoordinate FloorCoordinate
         {
-            get { return new WorldCoordinate(_x, _y, 0f); }
+            get
+            {
+                return Context != null && Context.PlayerKnown
+                    ? new WorldCoordinate(Context.PlayerX, Context.PlayerY, 0f)
+                    : new WorldCoordinate(_x, _y, 0f);
+            }
         }
 
         public override float Hitpoints
@@ -198,7 +203,7 @@ namespace SuperD3Hud.TurboHost
         }
 
         public bool IsMe { get { return true; } }
-        public bool IsInGame { get { return Context != null && Context.GameRunning; } }
+        public bool IsInGame { get { return Context != null && Context.GameRunning && Context.PlayerKnown; } }
         public IHeadStone HeadStone { get { return null; } }
         public bool HasValidActor { get { return Context != null && Context.PlayerKnown; } }
         public override float RadiusScaled { get { return 2.5f; } }
@@ -855,7 +860,7 @@ namespace SuperD3Hud.TurboHost
             }
         }
 
-        public override uint AcdId { get { return _marker == null || _marker.Id < 0 ? 0u : (uint)_marker.Id; } }
+        public override uint AcdId { get { return _marker == null || _marker.Id == -1 ? 0u : unchecked((uint)_marker.Id); } }
 
         public override IWorldCoordinate FloorCoordinate
         {
@@ -872,7 +877,7 @@ namespace SuperD3Hud.TurboHost
         public override float Hitpoints { get { return _marker == null || !IsFinite(_marker.Health) || _marker.Health < 0f ? 0f : _marker.Health; } }
 
         public bool IsAlive { get { return _marker != null && IsFinite(_marker.Health) && _marker.Health > 0f; } }
-        public bool IsElite { get { return _marker != null && _marker.IsElite; } }
+        public bool IsElite { get { return _marker != null && (_marker.IsElite || _marker.IsBoss); } }
         public override float RadiusBottom
         {
             get
@@ -888,7 +893,14 @@ namespace SuperD3Hud.TurboHost
             get { return RadiusBottom; }
         }
 
-        public double MaxHealth { get { return Math.Max(1.0, (double)Hitpoints); } }
+        public double MaxHealth
+        {
+            get
+            {
+                double current = Math.Max(1.0, (double)Hitpoints);
+                return _marker != null && IsFinite(_marker.MaxHealth) ? Math.Max(current, _marker.MaxHealth) : current;
+            }
+        }
         public double CurHealth { get { return (double)Hitpoints; } }
 
         public ActorRarity Rarity

@@ -5,6 +5,8 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
+. (Join-Path $root 'compat\paths.ps1')
+$turboRoot = Get-TurboHudSourceRoot $root
 $srcDir = Join-Path $root 'src'
 $binDir = Join-Path $root 'bin'
 $out = Join-Path $binDir 'SuperD3Hud.exe'
@@ -38,8 +40,8 @@ if (-not (Test-Path $api)) {
 }
 
 $defaultApi = Join-Path $binDir 'Turbo.Plugins.Default.dll'
-if (-not (Test-Path $defaultApi)) {
-    Write-Host 'Plugin base class not found, building it...'
+if ($env:SUPERD3HUD_TURBOHUD -or -not (Test-Path $defaultApi)) {
+    Write-Host 'Building the plugin base...'
     & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'compat\build-default.ps1')
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path $defaultApi)) { throw 'Could not build Turbo.Plugins.Default.dll.' }
 }
@@ -76,6 +78,7 @@ foreach ($line in $output) { Write-Host $line }
 if ($code -ne 0) { throw ('csc failed with exit code ' + $code) }
 
 Copy-Item (Join-Path $root 'README.md') (Join-Path $binDir 'README.md') -Force -ErrorAction SilentlyContinue
+Copy-Item (Join-Path $root 'README.ru.md') (Join-Path $binDir 'README.ru.md') -Force
 
 # TurboHUD example plugins travel with the program, so a fresh install can
 # create its plugin folder from them.
@@ -87,11 +90,12 @@ if (Test-Path $examples) {
 }
 
 $roslynTarget = Join-Path $binDir 'roslyn\csc.exe'
-if (-not (Test-Path $roslynTarget)) {
-    $roslynSource = 'D:\ARL\th\TurboHUD_LightningMOD_For_D3\TurboHUD\roslyn'
+if ($env:SUPERD3HUD_TURBOHUD -or -not (Test-Path $roslynTarget)) {
+    $roslynSource = Join-Path $turboRoot 'roslyn'
     if (Test-Path $roslynSource) {
         Write-Host 'Copying bundled Roslyn compiler...'
-        Copy-Item $roslynSource (Join-Path $binDir 'roslyn') -Recurse -Force -ErrorAction SilentlyContinue
+        $compilerDir = New-Item -ItemType Directory -Path (Join-Path $binDir 'roslyn') -Force
+        Copy-Item (Join-Path $roslynSource '*') $compilerDir.FullName -Recurse -Force
     }
 }
 
@@ -115,9 +119,9 @@ Write-Host 'Build OK.'
 
 if ($Run) {
     Write-Host 'Running self-test...'
-    & $out --selftest
-    $code = $LASTEXITCODE
-    $report = Join-Path $root 'config\selftest.txt'
+    $test = Start-Process -FilePath $out -ArgumentList '--selftest' -WindowStyle Hidden -PassThru -Wait
+    $code = $test.ExitCode
+    $report = Join-Path $binDir 'config\selftest.txt'
     if (Test-Path $report) { Get-Content $report }
     exit $code
 }

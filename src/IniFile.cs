@@ -51,7 +51,7 @@ namespace SuperD3Hud
             if (AppPaths.ReadOnly && IsAppSettingsFile()) return;
 
             string dir = System.IO.Path.GetDirectoryName(_path);
-            string temp = _path + ".tmp";
+            string temp = _path + "." + Guid.NewGuid().ToString("N") + ".tmp";
             string[] lines = _lines.ToArray();
             UTF8Encoding encoding = new UTF8Encoding(false);
             Exception lastError = null;

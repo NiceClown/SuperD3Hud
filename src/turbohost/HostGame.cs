@@ -16,7 +16,9 @@ namespace SuperD3Hud.TurboHost
         private readonly HostContext _context;
         private readonly HostSnoController _sno;
 
-        private int _cachedRevision = -1;
+        private ActorSnapshot _cachedActors;
+        private InventorySnapshot _cachedInventory;
+        private int _cachedWorld;
         private HostPlayer _me;
         private List<IMonster> _monsters;
         private List<IMonster> _aliveMonsters;
@@ -96,7 +98,7 @@ namespace SuperD3Hud.TurboHost
             }
         }
         public bool IsPaused { get { return false; } }
-        public bool IsInGame { get { return _context != null && _context.GameRunning; } }
+        public bool IsInGame { get { return _context != null && _context.GameRunning && _context.PlayerKnown; } }
         public bool IsInTown { get { return false; } }
         public MapMode MapMode
         {
@@ -332,52 +334,32 @@ namespace SuperD3Hud.TurboHost
 
         private void EnsureCache()
         {
-            if (_context == null)
+            if (!IsInGame || _context.Actors == null)
             {
-                if (_cachedRevision == -1) return;
-                _me = null;
-                _monsters = new List<IMonster>();
-                _aliveMonsters = new List<IMonster>();
-                _items = new List<IItem>();
-                _actors = new List<IActor>();
-                _players = new List<IPlayer>();
-                _cacheWasInGame = false;
-                _cachedRevision = -1;
+                if (_cacheWasInGame)
+                {
+                    _me = null;
+                    _monsters = new List<IMonster>();
+                    _aliveMonsters = new List<IMonster>();
+                    _items = new List<IItem>();
+                    _actors = new List<IActor>();
+                    _players = new List<IPlayer>();
+                    _cachedActors = null;
+                    _cachedInventory = null;
+                    _cacheWasInGame = false;
+                }
                 return;
             }
 
-            // A failed/disconnected service update may not increment Revision.
-            // Do not expose the previous session's actors in that case.
-            if (!_context.GameRunning)
-            {
-                if (_cachedRevision == _context.Revision && !_cacheWasInGame) return;
-                _me = null;
-                _monsters = new List<IMonster>();
-                _aliveMonsters = new List<IMonster>();
-                _items = new List<IItem>();
-                _actors = new List<IActor>();
-                _players = new List<IPlayer>();
-                _cachedRevision = _context.Revision;
-                _cacheWasInGame = false;
-                return;
-            }
-
-            if (_cachedRevision == _context.Revision && _cacheWasInGame) return;
-            _cachedRevision = _context.Revision;
-            _cacheWasInGame = true;
-
+            // The context revision advances on every render tick. Monster and
+            // item wrappers can live as long as the immutable snapshots do.
             ActorSnapshot actors = _context.Actors;
-            if (actors == null)
-            {
-                _me = null;
-                _monsters = new List<IMonster>();
-                _aliveMonsters = new List<IMonster>();
-                _items = new List<IItem>();
-                _actors = new List<IActor>();
-                _players = new List<IPlayer>();
-                _cacheWasInGame = true;
-                return;
-            }
+            if (_cacheWasInGame && ReferenceEquals(actors, _cachedActors) &&
+                ReferenceEquals(_cachedInventory, _context.Inventory) && _cachedWorld == _context.WorldId) return;
+            _cachedActors = actors;
+            _cachedInventory = _context.Inventory;
+            _cachedWorld = _context.WorldId;
+            _cacheWasInGame = true;
 
             bool hasPlayer = actors.HasPlayer || _context.PlayerKnown;
             float playerX = actors.HasPlayer ? actors.PlayerX : _context.PlayerX;
@@ -406,7 +388,7 @@ namespace SuperD3Hud.TurboHost
                 {
                     LootMarker marker = loot[i];
                     if (marker == null) continue;
-                    _items.Add(new HostItem(_context, _sno, marker.Gbid, marker.IsSet ? 9 : 9,
+                    _items.Add(new HostItem(_context, _sno, marker.Gbid, 9,
                                             marker.Rank, marker.Name, marker.X, marker.Y,
                                             0, 0, true));
                 }

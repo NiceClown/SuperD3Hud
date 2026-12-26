@@ -4,17 +4,25 @@
 
 **[Download SuperD3Hud-Setup.exe for Windows x64](https://github.com/NiceClown/SuperD3Hud/releases/latest/download/SuperD3Hud-Setup.exe)** · [All releases and checksums](https://github.com/NiceClown/SuperD3Hud/releases)
 
-A standalone local launcher, plugin host, Diablo III-styled map overlay, built-in HUD, and smart town macro engine for **Diablo III** (`2.8.0.99920`). Combines game launching, TurboHUD-compatible `.cs` plugins, 60 FPS overlay rendering, and configurable town/rift automation in a single portable application.
+A standalone local launcher, plugin host, Diablo III-styled map overlay, built-in HUD, and smart town macro engine for **Diablo III** (`2.8.0.99920`). Combines game launching, TurboHUD-compatible `.cs` plugins, map and HUD overlays, and configurable town/rift automation in a single portable application.
 
-> **Important Notice.** SuperD3Hud is an independent project. It does not decrypt protected plugins, does not bypass subscription or license checks, and never contacts any third-party servers. Everything runs locally on your machine and manages open `.cs` plugins only. Commercial third-party plugins still require a valid license from their respective authors.
+> **Trusted plugins only.** This independent, free host runs local C# code with your Windows permissions. Third-party plugins may access files or the network. SuperD3Hud supports open source files and does not unlock encrypted or licensed plugins.
 >
-> *Note on UI localization: the desktop launcher interface and default macro/HUD labels are currently in Russian, while all source code, CLI diagnostics, and TurboHUD plugin APIs are in standard English / C#.*
+> The launcher UI is in Russian. The [Russian guide](README.ru.md) uses the labels shown in the app.
 
-## What's New in 1.8.0
+## What's new in 1.9.0
+
+- **Large map detection** checks the game's zoom control before showing the overlay. The launcher clears the previous floor during loading and resets detection on a world or focus change.
+- **Map rendering** prepares terrain on a worker and reuses it while panning. A shared projection keeps plugin markers, the minimap and the full-size floor aligned.
+- **Boss tracking** checks living monsters in the current world, gives known bosses priority in crowded areas, and can point to an off-screen boss at the edge of the minimap. Health percentages require a known maximum.
+- **Plugins** now have per-class switches, filters, hook timings, error details and retry. Files compile in the background. Area notifications, customizer ordering and the visibility of map and ground layers follow the current frame.
+- **Stability** improves on transitions and during logging. The installer preserves configuration on upgrade and attempts rollback on a failed file replacement.
+
+## Previous release 1.8.0
 
 - **Diablo III Visual Theme & Smooth 60 FPS Animations**
   - **Seamless parchment-and-gold map silhouette:** replaced cold blue approximation rectangles and internal navmesh tile seams with a baked world-space rasterized silhouette (`LockBits` morphological contour pass) featuring warm smoky parchment floors, crisp dark obsidian halos, antique-gold walls/pillars, and a soft circular minimap edge vignette.
-  - **Critically-damped 60 FPS smoothing:** player, monster, and loot tracking use high-resolution `Stopwatch` exponential smoothing (with instant snapping on teleports/zone transitions > 35 yards) instead of overshoot-prone linear extrapolation.
+  - **Motion smoothing** player, monster, and loot tracking use high-resolution `Stopwatch` exponential smoothing (with instant snapping on teleports/zone transitions > 35 yards) instead of overshoot-prone linear extrapolation.
   - **Zero-allocation gothic HUD overlay:** `HudOverlay` now reuses a persistent DIB-backed layered window surface across frames (eliminating per-frame full-screen bitmap allocations), with smooth Rift/Greater Rift progress bar damping + sheen sweep, 100% Rift Guardian glow pulse, and skill ready-flash animations.
   - **Diablo III launcher theme & TurboHUD UI calibration:** updated launcher controls (`Ui`, `DashboardPage`, `MapPage`) to an obsidian and hammered bronze-gold palette; added accurate resolution-scaled UI rectangles for Health/Resource globes, latency meter, portrait-bottom, and clock elements, and fixed bold Cyrillic text width measurement in `GroundLabelDecorator` boxes.
 - **Smart Memory-Aware Town Automation & Item Protection**
@@ -59,7 +67,7 @@ A standalone local launcher, plugin host, Diablo III-styled map overlay, built-i
 - **HUD Config & Files** — Optional editors for `hud.ini` (with backups and `app.config` Roslyn path repair), `config.xml`, `hotkeys.xml`, and `pickit_sc_70.ini` / `pickit_hc_70.ini`.
 - **Profiles & Tray** — Local ZIP profile import/export with zero cloud dependencies, plus minimize-to-tray support while keeping global hotkeys active.
 
-The only optional network request is checking public GitHub Releases on your configured repository. There is no telemetry, no analytics, and no account login. All settings stay in `config/` next to `SuperD3Hud.exe`.
+The launcher's optional update check uses GitHub Releases. Plugins run independently. Launcher settings stay in `config/` next to `SuperD3Hud.exe`.
 
 ## Requirements
 
@@ -74,15 +82,9 @@ The only optional network request is checking public GitHub Releases on your con
 2. Run it to unpack the launcher, `Turbo.Plugins.dll`, `Turbo.Plugins.Default.dll`, SharpDX libraries, bundled Roslyn compiler, examples, and default configuration in place.
 3. Launch Diablo III and play — the launcher finds the game automatically and compiles local `.cs` plugins using the bundled compiler.
 
-To build the self-extracting installer from source:
+To upgrade, close the launcher from the system tray and run the new installer in the folder containing your existing `SuperD3Hud.exe`. Existing `config`, `plugins-turbohud` and `plugins-local` files are preserved. For an unattended update without launching the app, run `SuperD3Hud-Setup.exe --quiet --target "C:\SuperD3Hud"`. Check the process exit code. Zero indicates success.
 
-```powershell
-git clone https://github.com/NiceClown/SuperD3Hud.git
-cd SuperD3Hud
-.\make-installer.ps1
-```
-
-## Building from Source
+## Building from source
 
 ```powershell
 git clone https://github.com/NiceClown/SuperD3Hud.git
@@ -90,7 +92,16 @@ cd SuperD3Hud
 .\build.ps1
 ```
 
-Output binary: `bin\SuperD3Hud.exe`.
+The base build produces `bin\SuperD3Hud.exe` with the public interfaces and a minimal plugin base. To build the **full** default set and the distributable installer, point the build at a local folder containing `plugins\Default` sources and `roslyn\csc.exe` with its compiler dependencies. The example path below is a placeholder. Release users already have these components in the installer.
+
+```powershell
+$env:SUPERD3HUD_TURBOHUD = 'C:\path\to\TurboHUD'
+.\make-installer.ps1
+.\tools\verify-installer.ps1
+.\tools\verify-overlay.ps1 -Benchmark
+```
+
+The verification scripts use fresh temporary folders. The benchmark measures off-screen drawing for a synthetic moving scene, excluding game rendering and desktop composition.
 
 ### CLI Diagnostics & Headless Verification
 
@@ -98,6 +109,7 @@ All diagnostic checks can run from the command line without opening the GUI:
 
 ```powershell
 .\bin\SuperD3Hud.exe --selftest             # Verify config, plugins, macros, math, and map rendering
+.\bin\SuperD3Hud.exe --log-thread-test      # Worker/UI logging without starting the game
 .\bin\SuperD3Hud.exe --functional           # Sandboxed settings & macro serialization test
 .\bin\SuperD3Hud.exe --map-check            # Inspect live Diablo III scenes, navcells, and player position
 .\bin\SuperD3Hud.exe --map-preview out_map  # Render synthetic minimap/panel/large-map PNGs
@@ -129,8 +141,10 @@ SuperD3Hud reads scene geometry directly from Diablo III memory:
 
 - **Strictly read-only:** opens the process with `PROCESS_VM_READ` only — never writes memory, injects DLLs, or suspends threads.
 - **Build verification:** checks the executable SHA-256 hash and scene iterator signature (`2.8.0.99920`) before reading pointers, failing closed on mismatched builds.
-- **Three display modes:** native minimap click-through overlay, standalone movable panel, and full-screen `Tab` map (also toggleable via `F9` and automatically hidden when opening the `M` waypoint/bounty map).
-- **60 FPS smoothness:** smooth `Stopwatch`-damped player and marker motion paired with baked seam-free parchment/gold wall silhouettes.
+- Display the minimap, a movable panel, or the large map. Loaded geometry is cached for smooth movement. Geometry outside the loaded scenes may be unavailable.
+- On **Карта → Большая карта**, the default `Visual` mode samples the top centre of the foreground game window locally. It checks for two consecutive matches of the zoom control, saves no screenshots and does not transmit pixels. A keypress only speeds up recognition. A stale or missing signal hides the overlay.
+- If the control is obscured, the UI is very small or exclusive fullscreen prevents capture, try borderless mode or choose `Toggle`, `Hold` or `Manual`. These modes disable image sampling. `F9` manually switches the overlay. `Tab` and `M` are the default map and waypoint bindings under **Оверлей HUD**. The stored option is `[map] DetectionMode` in `config\settings.ini`. Legacy `LargeAuto=0` selects manual mode.
+- The optional `ShowBossDirection` indicator requires monster markers. It points to the nearest detected boss outside the minimap, based on living actors loaded in the current world. It cannot locate an unspawned boss or guarantee coverage of every variant.
 
 ## Built-in HUD & Cooldowns
 
@@ -203,7 +217,8 @@ Scripts are plain text, one command per line (`#` starts a comment). Reference c
 SuperD3Hud embeds an independent compatibility layer (`Turbo.Plugins.dll` built from the open `compat/interfaces` definitions + `Turbo.Plugins.Default.dll` built from open `BasePlugin`/default helpers):
 
 - Compiles user `.cs` plugins placed in `plugins-turbohud\` locally using Roslyn at startup.
-- Supports `IAfterCollectHandler`, `IBeforeRenderHandler`, `IInGameTopPainter`, and `IInGameWorldPainter`.
+- Supports `ICustomizer`, `INewAreaHandler`, `IAfterCollectHandler`, `IBeforeRenderHandler`, `IInGameTopPainter` and `IInGameWorldPainter`. Some API properties still return defaults. A successful compile does not guarantee every feature works.
+- Folder import skips a bundled `Default` set and backs up changed files as `.bak`. Plugins with multiple classes keep separate switches. Repeated failures suspend the failing callback, which can be retried in the plugin panel.
 - Provides `IController` implementations (`Game`, `Render`, `Sno`, `Inventory`, `Input`, `Queue`, `SceneReveal`, `Avoidance`, `Interaction`, `Target`, `ActorQuery`, `Window`, `Time`, `Sound`, `Tracker`, `TextLog`) backed by SuperD3Hud's read-only snapshots.
 - Sample API plugins (`Stage1Demo.cs` – `Stage4Demo.cs`, `SuperD3HudStatusPlugin.cs`) ship in `examples/turbohud/`.
 
@@ -232,9 +247,11 @@ SuperD3Hud/
     MapReader.cs           Scene, navcell asset, and reveal-cache reader
     MapGeometry.cs         Quaternion transforms, isometric projection, player reader
     MapService.cs          Background map capture service with persistent asset cache
-    MapOverlay.cs          Layered 60 FPS parchment/gold silhouette & marker overlay
+    MapOverlay.cs          Cached terrain, floor outlines and markers
     MapTests.cs            Geometry, visual style, and projection tests
-    LargeMapTracker.cs     Low-level keyboard hook & Tab/M large map tracker
+    LargeMapTracker.cs     Focus, input and map state transitions
+    MapVisibility.cs       Local zoom control recognition and display policy
+    MapProjection.cs       Shared map transforms for HUD and plugins
     Ui.cs                  Obsidian & bronze-gold Diablo theme and shared controls
     MainForm.cs            Main launcher window, navigation, tray icon, 60 Hz tick
     DashboardPage.cs       Dashboard tab

@@ -175,6 +175,11 @@ namespace SuperD3Hud.TurboHost
             if (plugin != null) _plugins.Add(plugin);
         }
 
+        internal void UnregisterPlugin(IPlugin plugin)
+        {
+            _plugins.Remove(plugin);
+        }
+
         /// <summary>Removes every plugin.</summary>
         public void ClearPlugins()
         {

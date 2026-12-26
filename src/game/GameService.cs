@@ -121,6 +121,42 @@ namespace SuperD3Hud.Game
         private double _lastSmoothSec;
         private bool _displayInitialized;
         private bool _playerKnown;
+        private int _playerWorld;
+        private long _lastPlayerSampleMs;
+
+        // A stalled worker must not keep drawing old positions indefinitely.
+        private bool PlayerFresh
+        {
+            get { return _playerKnown && _playerClock.ElapsedMilliseconds - _lastPlayerSampleMs <= 750; }
+        }
+
+        internal bool IsCurrentWorld(int world)
+        {
+            lock (_sync) return world != 0 && _playerWorld == world && PlayerFresh;
+        }
+
+        internal int GetPlayerFrame(out float x, out float y)
+        {
+            lock (_sync)
+            {
+                GetSmoothPlayer(out x, out y);
+                return PlayerFresh ? _playerWorld : 0;
+            }
+        }
+
+        private void ChangeWorld(int world)
+        {
+            lock (_sync)
+            {
+                if (_playerWorld == world) return;
+                _playerWorld = world;
+                _playerKnown = _displayInitialized = false;
+                _actors.Reset();
+                _buffs.Reset();
+                _nextFast = _nextActors = DateTime.MinValue;
+                _revision++;
+            }
+        }
 
         /// <summary>
         /// The player position for drawing. Exponentially tracks the latest
@@ -180,12 +216,13 @@ namespace SuperD3Hud.Game
         }
 
         /// <summary>True when the player position is known.</summary>
-        public bool PlayerKnown { get { lock (_sync) return _playerKnown; } }
+        public bool PlayerKnown { get { lock (_sync) return PlayerFresh; } }
 
         private void RememberPlayer(float x, float y)
         {
             lock (_sync)
             {
+                _lastPlayerSampleMs = _playerClock.ElapsedMilliseconds;
                 _playerX = x;
                 _playerY = y;
                 if (!_playerKnown || !_displayInitialized)
@@ -408,22 +445,22 @@ namespace SuperD3Hud.Game
 
             int world = 0;
             int slot = -1;
+            ActorRecord player = default(ActorRecord);
             try
             {
-                ActorRecord player;
-                if (_memory != null && _reader != null && _reader.TryReadLocalPlayer(out player))
+                if (_reader != null && _reader.TryReadLocalPlayer(out player) &&
+                    player.WorldId != -1 && !float.IsNaN(player.X) && !float.IsNaN(player.Y)
+                    && !float.IsInfinity(player.X) && !float.IsInfinity(player.Y))
                 {
                     world = player.WorldId;
                     slot = _reader.LocalPlayerSlot;
-                    // The position is read every loop, so the overlays can
-                    // follow the character without waiting for the slow
-                    // actor poll.
-                    if (!float.IsNaN(player.X) && !float.IsNaN(player.Y))
-                        RememberPlayer(player.X, player.Y);
                 }
             }
             catch { }
 
+            ChangeWorld(world);
+            if (world == 0) { Sleep(40); return; }
+            RememberPlayer(player.X, player.Y);
             if (now >= _nextFast)
             {
                 _nextFast = now.AddMilliseconds(25);
@@ -542,7 +579,11 @@ namespace SuperD3Hud.Game
 
         private void PollActors(int world)
         {
-            if (!_features.Actors) return;
+            if (!_features.Actors)
+            {
+                if (_actors.Snapshot.WorldId != 0) _actors.Reset();
+                return;
+            }
             GameReader reader = _reader;
             if (reader == null || world == 0) return;
 
@@ -613,6 +654,7 @@ namespace SuperD3Hud.Game
             _processId = 0;
             _baseAddress = IntPtr.Zero;
             _sessionStartTicks = 0;
+            ChangeWorld(0);
             lock (_sync)
             {
                 _playerKnown = false;

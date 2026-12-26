@@ -55,7 +55,7 @@ namespace SuperD3Hud
             Controls.Add(Ui.Header("Файлы HUD",
                 "config.xml, hotkeys.xml и фильтр лута pickit. Локальные файлы, без аккаунта и сети."));
 
-            TabControl tabs = new TabControl();
+            TabControl tabs = new DarkTabs(166);
             tabs.Dock = DockStyle.Fill;
             tabs.Font = new Font("Segoe UI", 10f);
             tabs.Padding = new Point(16, 6);

@@ -25,18 +25,19 @@ namespace SuperD3Hud.TurboHud
         public const int StageTopInventory = 5;
         public const int StageTopAfterClip = 6;
         /// <summary>Number of per-frame hook stages (the size of <see cref="Hooks"/>).</summary>
-        public const int HookStageCount = 7;
+        public const int StageNewArea = 7;
+        public const int HookStageCount = 8;
         // One-shot stages. They only appear in the current-plugin marker and
         // in error texts; they have no per-frame state.
-        public const int StageLoad = 7;
-        public const int StageCustomize = 8;
+        public const int StageLoad = 8;
+        public const int StageCustomize = 9;
 
         /// <summary>Stage names, indexed by the Stage* constants. They match the old log prefixes.</summary>
         public static readonly string[] StageNames =
         {
             "AfterCollect", "BeforeRender", "PaintWorld(Ground)", "PaintWorld(Map)",
             "PaintTop(BeforeClip)", "PaintTop(Inventory)", "PaintTop(AfterClip)",
-            "Load", "Customize"
+            "OnNewArea", "Load", "Customize"
         };
 
         public static string StageName(int stage)
@@ -48,7 +49,35 @@ namespace SuperD3Hud.TurboHud
         public string RelativePath;
         public string ClassName;
         public string Description;
-        public bool Enabled;
+        // Customizers and Hud.TogglePlugin write IPlugin.Enabled directly.
+        // The GUI, scheduler and cross-plugin queries must all see the same flag.
+        private bool _requested;
+        public bool Enabled
+        {
+            get
+            {
+                try { return Instance == null ? _requested : Instance.Enabled; }
+                catch { return false; }
+            }
+            set
+            {
+                if (Instance != null) Instance.Enabled = value;
+                _requested = value;
+            }
+        }
+        internal bool Requested { get { return _requested; } }
+        internal string StateKey;
+        internal int SortOrder;
+        public bool HasProblem
+        {
+            get
+            {
+                if (!Compiled || Instance == null || Suspended || !string.IsNullOrEmpty(Error)) return true;
+                foreach (TurboHookState stage in Hooks)
+                    if (stage.ConsecutiveFailures > 0) return true;
+                return false;
+            }
+        }
         public bool Compiled;
         public string Error;
         public IPlugin Instance;
@@ -99,9 +128,9 @@ namespace SuperD3Hud.TurboHud
                 for (int i = 0; i < Hooks.Length; i++)
                 {
                     TurboHookState hook = Hooks[i];
-                    if (!hook.Disabled) continue;
+                    if (!hook.Disabled && hook.ConsecutiveFailures == 0) continue;
                     if (text.Length > 0) text.Append("; ");
-                    text.Append("Приостановлен ").Append(StageNames[i]).Append(": ").Append(hook.LastError ?? "");
+                    text.Append(hook.Disabled ? "Приостановлен " : "Ошибка ").Append(StageNames[i]).Append(": ").Append(hook.LastError ?? "");
                 }
                 if (text.Length > 0) return text.ToString();
 
@@ -161,8 +190,9 @@ namespace SuperD3Hud.TurboHud
 
         private readonly object _sync = new object();
         private readonly List<TurboPluginEntry> _plugins = new List<TurboPluginEntry>();
-        private readonly Dictionary<string, TurboPluginEntry> _byPath =
-            new Dictionary<string, TurboPluginEntry>(StringComparer.OrdinalIgnoreCase);
+        private List<TurboPluginEntry> _framePlugins = new List<TurboPluginEntry>();
+        private bool _newGame;
+        private ISnoArea _area;
         private readonly HostContext _context = new HostContext();
         private readonly HostCanvas _canvas = new HostCanvas();
         private readonly string _folder;
@@ -316,22 +346,30 @@ namespace SuperD3Hud.TurboHud
 
         public void Load()
         {
-            try { Directory.CreateDirectory(_folder); }
-            catch { }
+            Install(CompileSources());
+        }
 
+        // Only I/O and compilation run on the worker. Keep the previous graph
+        // live until the UI thread can register and initialize its replacement.
+        internal List<TurboCompiledPlugin> CompileSources()
+        {
+            Directory.CreateDirectory(_folder);
             EnsureExample();
+            return TurboPluginCompiler.CompileFolder(_folder, Emit);
+        }
 
+        internal void Install(List<TurboCompiledPlugin> compiled)
+        {
             lock (_sync)
             {
                 foreach (TurboPluginEntry entry in _plugins) UnloadInstance(entry);
                 _plugins.Clear();
-                _byPath.Clear();
+                _loaded = false;
             }
 
             _controller = new HostController(_context, _canvas);
             _controller.DebugLog += delegate(string text) { Emit("TurboHUD: " + text); };
 
-            List<TurboCompiledPlugin> compiled = TurboPluginCompiler.CompileFolder(_folder, Emit);
             Dictionary<string, bool> states = LoadStates();
 
             lock (_sync)
@@ -347,54 +385,77 @@ namespace SuperD3Hud.TurboHud
                     entry.Compiled = result.Ok;
                     entry.Error = result.Error;
 
+                    // Several plugin classes can share a .cs file. Read older
+                    // per-file flags as a migration fallback only.
+                    entry.StateKey = entry.RelativePath + "|" + (result.Ok ? result.PluginType.FullName : result.ClassName);
                     bool enabled;
-                    bool known = states.TryGetValue(entry.RelativePath, out enabled);
-                    entry.Enabled = enabled;
-
+                    bool known = states.TryGetValue(entry.StateKey, out enabled) ||
+                                 states.TryGetValue(entry.RelativePath, out enabled);
+                    entry.Enabled = known ? enabled : result.Ok;
                     if (result.Ok)
                     {
                         try
                         {
-                            IPlugin instance = (IPlugin)Activator.CreateInstance(result.PluginType);
-                            entry.Instance = instance;
-                            entry.Description = Describe(instance);
-
-                            if (!known) entry.Enabled = true;
-
-                            _controller.RegisterPlugin(instance);
-                            MarkCurrent(entry, TurboPluginEntry.StageLoad);
-                            try { instance.Load(_controller); }
-                            finally { ClearCurrent(); }
+                            entry.Instance = (IPlugin)Activator.CreateInstance(result.PluginType);
+                            _controller.RegisterPlugin(entry.Instance);
                         }
-                        catch (Exception ex)
-                        {
-                            entry.Error = "Load: " + ex.Message;
-                        }
+                        catch (Exception ex) { FailLoad(entry, ex); }
                     }
-                    else
-                    {
-                        Emit("Plugin " + entry.ClassName + ": " + entry.Error);
-                    }
-
+                    else Emit("Plugin " + entry.ClassName + ": " + entry.Error);
                     _plugins.Add(entry);
-                    _byPath[entry.RelativePath] = entry;
                 }
+
+                // Register the complete set first, so Load may resolve peers
+                // irrespective of assembly enumeration and source-file order.
+                foreach (TurboPluginEntry entry in _plugins)
+                {
+                    if (entry.Instance == null) continue;
+                    MarkCurrent(entry, TurboPluginEntry.StageLoad);
+                    try
+                    {
+                        entry.Instance.Load(_controller);
+                        entry.Enabled = entry.Requested;
+                        entry.Description = Describe(entry.Instance);
+                    }
+                    catch (Exception ex) { FailLoad(entry, ex); }
+                    finally { ClearCurrent(); }
+                }
+                SortPlugins();
             }
 
-            lock (_sync) _plugins.Sort(ComparePluginOrder);
-
             RunCustomizers();
-
+            lock (_sync)
+            {
+                SortPlugins(); // A customizer may change another plugin's Order.
+                _framePlugins = new List<TurboPluginEntry>(_plugins);
+            }
             _lastWorldId = NoWorld;
             _loaded = true;
             Emit("TurboHUD plugins: loaded " + CountLoaded() + " of " + _plugins.Count + ".");
         }
 
+        private void FailLoad(TurboPluginEntry entry, Exception error)
+        {
+            UnloadInstance(entry);
+            entry.Compiled = false;
+            entry.Error = "Load: " + error.GetBaseException().Message;
+            Emit("Plugin " + entry.ClassName + ": " + entry.Error);
+        }
+
+        private void SortPlugins()
+        {
+            foreach (TurboPluginEntry entry in _plugins)
+            {
+                if (entry.Instance == null) continue;
+                try { entry.SortOrder = entry.Instance.Order; }
+                catch (Exception ex) { FailLoad(entry, ex); }
+            }
+            _plugins.Sort(ComparePluginOrder);
+        }
+
         private static int ComparePluginOrder(TurboPluginEntry a, TurboPluginEntry b)
         {
-            int orderA = a != null && a.Instance != null ? a.Instance.Order : 0;
-            int orderB = b != null && b.Instance != null ? b.Instance.Order : 0;
-            int cmp = orderA.CompareTo(orderB);
+            int cmp = a.SortOrder.CompareTo(b.SortOrder);
             if (cmp != 0) return cmp;
             return string.Compare(a != null ? a.ClassName : "", b != null ? b.ClassName : "", StringComparison.OrdinalIgnoreCase);
         }
@@ -443,6 +504,7 @@ namespace SuperD3Hud.TurboHud
                     TurboPluginEntry entry = new TurboPluginEntry();
                     entry.FilePath = defaultDll;
                     entry.RelativePath = relPath;
+                    entry.StateKey = relPath;
                     entry.ClassName = type.Name;
                     entry.Compiled = true;
 
@@ -450,7 +512,6 @@ namespace SuperD3Hud.TurboHud
                     {
                         IPlugin instance = (IPlugin)Activator.CreateInstance(type);
                         entry.Instance = instance;
-                        entry.Description = Describe(instance);
 
                         if (!known)
                         {
@@ -471,20 +532,10 @@ namespace SuperD3Hud.TurboHud
                         entry.Enabled = enabled;
 
                         _controller.RegisterPlugin(instance);
-                        MarkCurrent(entry, TurboPluginEntry.StageLoad);
-                        try { instance.Load(_controller); }
-                        finally { ClearCurrent(); }
                     }
-                    catch (Exception ex)
-                    {
-                        entry.Error = "Load: " + ex.Message;
-                    }
-
+                    catch (Exception ex) { FailLoad(entry, ex); }
                     _plugins.Add(entry);
-                    _byPath[entry.RelativePath] = entry;
                 }
-
-                _plugins.Sort(ComparePluginOrder);
             }
             catch (Exception ex)
             {
@@ -512,12 +563,6 @@ namespace SuperD3Hud.TurboHud
             catch { return Path.GetFileName(file); }
         }
 
-        private static readonly string[] DemoFiles =
-        {
-            "Stage1Demo.cs", "Stage2Demo.cs", "Stage3Demo.cs", "Stage4Demo.cs",
-            "SuperD3HudStatusPlugin.cs"
-        };
-
         private void EnsureExample()
         {
             try
@@ -528,12 +573,8 @@ namespace SuperD3Hud.TurboHud
                                    StringComparison.OrdinalIgnoreCase))
                     return;
 
-                // The folder is created with a short note, not with plugins:
-                // the built-in HUD already draws the game, and a user's own
-                // TurboHUD plugins should be the only ones running. The stage
-                // demos live in examples\turbohud and can be copied on demand.
-                MigrateOldDemos();
-
+                // Never remove imported sources on startup. Even a familiar
+                // demo filename can contain the user's modified plugin.
                 string readme = Path.Combine(_folder, "readme.txt");
                 if (!File.Exists(readme))
                     File.WriteAllText(readme, FolderReadme, new UTF8Encoding(true));
@@ -545,45 +586,13 @@ namespace SuperD3Hud.TurboHud
             catch { }
         }
 
-        /// <summary>
-        /// Removes the demo plugins that earlier versions copied here, but only
-        /// when the folder still contains nothing but those exact files.
-        /// </summary>
-        private void MigrateOldDemos()
-        {
-            try
-            {
-                string marker = Path.Combine(_folder, ".created");
-                if (!File.Exists(marker)) return;
-
-                string[] files = Directory.GetFiles(_folder, "*.cs", SearchOption.AllDirectories);
-                if (files.Length == 0) return;
-
-                foreach (string file in files)
-                {
-                    string name = Path.GetFileName(file);
-                    bool known = false;
-                    for (int i = 0; i < DemoFiles.Length; i++)
-                        if (string.Equals(name, DemoFiles[i], StringComparison.OrdinalIgnoreCase))
-                            known = true;
-                    if (!known) return;
-                }
-
-                foreach (string file in files)
-                {
-                    try { File.Delete(file); } catch { }
-                }
-            }
-            catch { }
-        }
-
         private const string FolderReadme =
 @"SuperD3Hud - плагины TurboHUD
 ============================
 
 Сюда можно положить .cs-файлы, написанные для публичного plugin-API TurboHUD.
 SuperD3Hud компилирует их сам при старте и вызывает те же хуки, что и
-оригинальный HUD: AfterCollect, BeforeRender, PaintTopInGame, PaintWorld.
+оригинальный HUD: OnNewArea, AfterCollect, BeforeRender, PaintTopInGame, PaintWorld.
 Сторонний движок TurboHUD для этого не нужен.
 
 Плагин - обычный класс, реализующий Turbo.Plugins.IPlugin (обычно через
@@ -699,37 +708,66 @@ namespace TurboPlugins
         {
             try
             {
-                StringBuilder text = new StringBuilder();
+                // Do not lose saved preferences for a temporarily broken or
+                // absent file when an unrelated plugin is switched.
+                Dictionary<string, bool> states = LoadStates();
                 lock (_sync)
                 {
                     foreach (TurboPluginEntry entry in _plugins)
-                        text.Append(entry.Enabled ? "E" : "D").Append('|').AppendLine(entry.RelativePath);
+                        if (entry.Instance != null && entry.Compiled)
+                            // ICustomizer can override a peer for the lifetime of this graph.
+                            states[entry.StateKey ?? entry.RelativePath] = entry.Requested;
                 }
+                StringBuilder text = new StringBuilder();
+                foreach (KeyValuePair<string, bool> state in states)
+                    text.Append(state.Value ? "E" : "D").Append('|').AppendLine(state.Key);
                 Directory.CreateDirectory(AppPaths.ConfigDir);
-                File.WriteAllText(StatesPath, text.ToString(), new UTF8Encoding(false));
+                string temp = StatesPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                try
+                {
+                    File.WriteAllText(temp, text.ToString(), new UTF8Encoding(false));
+                    if (File.Exists(StatesPath)) File.Replace(temp, StatesPath, null);
+                    else File.Move(temp, StatesPath);
+                }
+                finally { if (File.Exists(temp)) File.Delete(temp); }
             }
-            catch { }
+            catch (Exception ex)
+            {
+                Emit("TurboHUD: не удалось сохранить настройки плагинов: " + ex.Message);
+                throw;
+            }
         }
 
         public void SetEnabled(TurboPluginEntry entry, bool enabled)
         {
-            if (entry == null) return;
+            if (entry == null || entry.Instance == null || !entry.Compiled) return;
+            bool requested;
             lock (_sync)
             {
-                if (entry.Enabled == enabled) return;
+                if (!_plugins.Contains(entry) || entry.Enabled == enabled) return;
+                requested = entry.Requested;
                 entry.Enabled = enabled;
                 // Switching a plugin back on is a request to try it again, so
                 // it also lifts a suspension from repeated failures.
                 if (enabled) ResumeEntry(entry);
             }
-            SaveStates();
+            try { SaveStates(); }
+            catch
+            {
+                entry.Enabled = requested;
+                entry.Instance.Enabled = !enabled;
+                throw;
+            }
         }
 
         private void UnloadInstance(TurboPluginEntry entry)
         {
             if (entry == null || entry.Instance == null) return;
+            if (_controller != null) _controller.UnregisterPlugin(entry.Instance);
             try { entry.Instance.Enabled = false; }
             catch { }
+            IDisposable disposable = entry.Instance as IDisposable;
+            if (disposable != null) try { disposable.Dispose(); } catch { }
             entry.Instance = null;
         }
 
@@ -761,16 +799,50 @@ namespace TurboPlugins
             if (!_loaded) return;
 
             _context.Update(service, windowForeground, windowX, windowY, windowWidth, windowHeight, largeMapOpen, largeMapScale);
-            UpdateUiScale(windowHeight);
+            CollectFrame(windowHeight);
+        }
 
-            List<TurboPluginEntry> snapshot;
-            lock (_sync) snapshot = new List<TurboPluginEntry>(_plugins);
+        internal void TickFrame(GameService service, bool foreground, Rectangle client, bool large,
+                                MapSettings settings, MapPoint player, int world, List<MapPolygon> floor,
+                                int scenes, int cells)
+        {
+            if (!_loaded) return;
+            _context.Update(service, foreground, client.Left, client.Top, client.Width, client.Height,
+                large, (float)settings.LargeScale);
+            _context.SceneCount = scenes;
+            _context.CellCount = cells;
+            if (_context.WorldId != world)
+            {
+                _context.SetActors(null);
+                _context.SpecialArea = 0;
+                _context.RiftPercentage = _context.CurrentQuestProgress = 0;
+            }
+            _context.WorldId = world;
+            _context.PlayerKnown = world != 0;
+            if (world != 0) SetPlayerPosition((float)player.X, (float)player.Y);
+            if (client.Width > 0 && client.Height > 0)
+                _context.Projection = large
+                    ? MapProjection.Large(client.Width, client.Height, settings, player, floor)
+                    : MapProjection.Mini(MapProjection.MinimapBounds(client.Width, client.Height), settings, player);
+            CollectFrame(client.Height);
+        }
 
+        internal void CollectFrame(int height)
+        {
+            UpdateUiScale(height);
+            List<TurboPluginEntry> snapshot = _framePlugins;
+            if (!_context.GameRunning) _lastWorldId = NoWorld;
             int world = _context.WorldId;
-            if (_lastWorldId != NoWorld && world != _lastWorldId)
+            if (_context.GameRunning && _context.PlayerKnown && world != 0 && world != _lastWorldId)
+            {
+                _newGame = _lastWorldId == NoWorld;
+                _lastWorldId = world;
+                // A dynamic world id is not an area SNO. Use the API's unknown
+                // value until a real area catalogue entry can be resolved.
+                _area = new HostSnoAreaInfo(0, "");
                 ResumeSuspended(snapshot, "world change");
-            _lastWorldId = world;
-
+                foreach (TurboPluginEntry entry in snapshot) RunHook(entry, TurboPluginEntry.StageNewArea);
+            }
             for (int i = 0; i < snapshot.Count; i++)
             {
                 TurboPluginEntry entry = snapshot[i];
@@ -785,7 +857,7 @@ namespace TurboPlugins
         /// </summary>
         public void Draw(Graphics graphics, int width, int height)
         {
-            if (!_loaded || graphics == null || _controller == null) return;
+            if (!_loaded || graphics == null || _controller == null || !_controller.Render.IsRenderEnabled) return;
 
             // Lets the canvas age its per-frame caches (the TextLayout sweep)
             // before any plugin asks for a layout in this frame. A failure
@@ -797,8 +869,7 @@ namespace TurboPlugins
             _canvas.Begin(graphics);
             try
             {
-                List<TurboPluginEntry> snapshot;
-                lock (_sync) snapshot = new List<TurboPluginEntry>(_plugins);
+                List<TurboPluginEntry> snapshot = _framePlugins;
 
                 // The passes run in TurboHUD order, each over all plugins, so
                 // every plugin's ground layer lies under every plugin's map and
@@ -808,8 +879,18 @@ namespace TurboPlugins
                 for (int stage = TurboPluginEntry.StageWorldGround;
                      stage <= TurboPluginEntry.StageTopAfterClip; stage++)
                 {
-                    for (int i = 0; i < snapshot.Count; i++)
-                        RunHook(snapshot[i], stage);
+                    if (stage == TurboPluginEntry.StageWorldGround && _context.LargeMapOpen) continue;
+                    var saved = graphics.Save();
+                    try
+                    {
+                        if (stage == TurboPluginEntry.StageWorldMap && !_context.LargeMapOpen && _controller.SceneReveal.MinimapClip)
+                            graphics.SetClip(_controller.Render.MinimapUiElement.Rectangle,
+                                System.Drawing.Drawing2D.CombineMode.Intersect);
+                        if (_context.LargeMapOpen)
+                            graphics.ExcludeClip(MapBannerProbe.Region(new Rectangle(0, 0, width, height)));
+                        for (int i = 0; i < snapshot.Count; i++) RunHook(snapshot[i], stage);
+                    }
+                    finally { graphics.Restore(saved); }
                 }
             }
             finally
@@ -835,12 +916,17 @@ namespace TurboPlugins
 
             // Resolve the interface before starting the clock, so the cast is
             // not counted as plugin time and non-implementers stay untimed.
+            INewAreaHandler newArea = null;
             IAfterCollectHandler afterCollect = null;
             IBeforeRenderHandler beforeRender = null;
             IInGameWorldPainter world = null;
             IInGameTopPainter top = null;
             switch (stage)
             {
+                case TurboPluginEntry.StageNewArea:
+                    newArea = instance as INewAreaHandler;
+                    if (newArea == null) return;
+                    break;
                 case TurboPluginEntry.StageAfterCollect:
                     afterCollect = instance as IAfterCollectHandler;
                     if (afterCollect == null) return;
@@ -867,6 +953,7 @@ namespace TurboPlugins
             {
                 switch (stage)
                 {
+                    case TurboPluginEntry.StageNewArea: newArea.OnNewArea(_newGame, _area); break;
                     case TurboPluginEntry.StageAfterCollect: afterCollect.AfterCollect(); break;
                     case TurboPluginEntry.StageBeforeRender: beforeRender.BeforeRender(); break;
                     case TurboPluginEntry.StageWorldGround: world.PaintWorld(WorldLayer.Ground); break;
@@ -908,7 +995,7 @@ namespace TurboPlugins
 
             hook.ConsecutiveFailures++;
             hook.TotalFailures++;
-            entry.Error = stageName + ": " + text;
+            string message = stageName + ": " + text;
 
             if (!string.Equals(text, hook.LastError, StringComparison.Ordinal))
             {
@@ -921,7 +1008,7 @@ namespace TurboPlugins
                 hook.LastError = text;
                 hook.SuppressedCount = 0;
                 hook.LastSummaryTimestamp = now;
-                Emit("Plugin " + entry.ClassName + ": " + entry.Error + FirstStackFrame(ex));
+                Emit("Plugin " + entry.ClassName + ": " + message + FirstStackFrame(ex));
             }
             else
             {
@@ -1069,9 +1156,11 @@ namespace TurboPlugins
         {
             lock (_sync)
             {
+                _loaded = false;
                 foreach (TurboPluginEntry entry in _plugins) UnloadInstance(entry);
+                _framePlugins.Clear();
+                _plugins.Clear();
             }
-            _loaded = false;
         }
 
         public void Dispose()

@@ -28,18 +28,25 @@ static class Program
     [STAThread]
     static int Main(string[] args)
     {
-        bool launch = true;
+        bool launch = true, quiet = false;
         string target = null;
         for (int i = 0; i < args.Length; i++)
         {
             if (args[i] == "--no-launch") launch = false;
-            else if (args[i] == "--target" && i + 1 < args.Length) target = args[++i];
+            else if (args[i] == "--quiet") quiet = true;
+            else if (args[i] == "--target" && i + 1 < args.Length && !string.IsNullOrWhiteSpace(args[i+1])) target = args[++i];
+            else return 2;
         }
 
         string own = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location);
         if (string.IsNullOrEmpty(own)) own = Environment.CurrentDirectory;
         if (string.IsNullOrEmpty(target)) target = own;
 
+        if (quiet)
+        {
+            try { SetupWindow.Install(target, null); return 0; }
+            catch (Exception ex) { Console.Error.WriteLine(ex.Message); return 1; }
+        }
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
 
@@ -58,7 +65,7 @@ sealed class SetupWindow : Form
     private readonly ProgressBar _progress;
     private readonly Button _startButton;
     private readonly CheckBox _launchCheck;
-    private int _exitCode;
+    private int _exitCode = 1;
 
     public int ExitCode { get { return _exitCode; } }
 
@@ -67,7 +74,7 @@ sealed class SetupWindow : Form
         _target = target;
         _launch = launch;
 
-        Text = "Установка SuperD3Hud";
+        Text = "Установка SuperD3Hud " + SuperD3Hud.ReleaseInfo.Version;
         FormBorderStyle = FormBorderStyle.FixedDialog;
         StartPosition = FormStartPosition.CenterScreen;
         ClientSize = new Size(520, 210);
@@ -78,7 +85,7 @@ sealed class SetupWindow : Form
         ForeColor = Color.WhiteSmoke;
 
         Label title = new Label();
-        title.Text = "SuperD3Hud — установка";
+        title.Text = "SuperD3Hud " + SuperD3Hud.ReleaseInfo.Version + " — установка";
         title.Font = new Font("Segoe UI", 13f, FontStyle.Bold);
         title.AutoSize = true;
         title.Location = new Point(18, 16);
@@ -88,6 +95,7 @@ sealed class SetupWindow : Form
         _pathLabel = new Label();
         _pathLabel.Text = "Папка: " + target;
         _pathLabel.AutoSize = false;
+        _pathLabel.AutoEllipsis = true;
         _pathLabel.Location = new Point(18, 52);
         _pathLabel.Size = new Size(484, 20);
         _pathLabel.ForeColor = Color.FromArgb(185, 190, 200);
@@ -125,6 +133,10 @@ sealed class SetupWindow : Form
         Controls.Add(_startButton);
 
         Shown += delegate { StartWork(); };
+        FormClosing += delegate(object sender, FormClosingEventArgs e)
+        {
+            if (!_startButton.Enabled && e.CloseReason == CloseReason.UserClosing) e.Cancel = true;
+        };
     }
 
     private void StartWork()
@@ -138,64 +150,7 @@ sealed class SetupWindow : Form
     {
         try
         {
-            using (Stream payload = OpenPayload())
-            {
-                if (payload == null)
-                {
-                    SetStatus("Не найден архив с файлами. Установщик повреждён.", true);
-                    return;
-                }
-
-                using (ZipArchive archive = new ZipArchive(payload, ZipArchiveMode.Read, true))
-                {
-                    List<ZipArchiveEntry> entries = new List<ZipArchiveEntry>(archive.Entries);
-                    int done = 0;
-                    foreach (ZipArchiveEntry entry in entries)
-                    {
-                        // The archive may use either separator, and a name must
-                        // never point outside the folder of the installation.
-                        string name = entry.FullName.Replace('\\', '/');
-                        if (name.StartsWith("/")) name = name.Substring(1);
-                        if (name.Length == 0) continue;
-
-                        bool isDirectory = name.EndsWith("/");
-                        if (isDirectory) name = name.Substring(0, name.Length - 1);
-                        if (name.Length == 0) continue;
-
-                        bool safe = true;
-                        foreach (string part in name.Split('/'))
-                        {
-                            if (part == "..") safe = false;
-                        }
-                        if (!safe) continue;
-
-                        string relative = name.Replace('/', Path.DirectorySeparatorChar);
-                        string path = Path.Combine(_target, relative);
-
-                        if (isDirectory)
-                        {
-                            Directory.CreateDirectory(path);
-                            continue;
-                        }
-
-                        // Keep the user's settings when updating an existing installation.
-                        if (name.StartsWith("config/", StringComparison.OrdinalIgnoreCase) && File.Exists(path))
-                            continue;
-
-                        string dir = Path.GetDirectoryName(path);
-                        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-
-                        using (Stream source = entry.Open())
-                        using (FileStream file = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None))
-                            source.CopyTo(file);
-
-                        done++;
-                        int percent = entries.Count == 0 ? 100 : (int)(done * 100L / entries.Count);
-                        SetProgress(percent, "Распаковка: " + Path.GetFileName(relative));
-                    }
-                }
-            }
-
+            Install(_target, SetProgress);
             SetProgress(100, "Готово. Файлы распакованы в папку установки.");
             Finish(true);
         }
@@ -203,6 +158,98 @@ sealed class SetupWindow : Form
         {
             SetStatus("Не удалось распаковать файлы: " + ex.Message, true);
             Finish(false);
+        }
+    }
+
+    private sealed class FileUpdate
+    {
+        public string Path, Temporary, Backup;
+        public bool Applied;
+    }
+
+    private static void ClearTemporary(string path)
+    {
+        try { if (!string.IsNullOrEmpty(path) && File.Exists(path)) File.Delete(path); }
+        catch { }
+    }
+
+    internal static void Install(string target, Action<int, string> progress)
+    {
+        string root = Path.GetFullPath(target).TrimEnd('\\', '/') + Path.DirectorySeparatorChar;
+        List<FileUpdate> changes = new List<FileUpdate>();
+        bool complete = false;
+        try
+        {
+            // Unpack before replacing any installed files. Temporary and backup files
+            // are siblings of their destination, so the final renames stay on one volume.
+            using (Stream payload = OpenPayload())
+            {
+                if (payload == null) throw new InvalidDataException("Не найден архив с файлами.");
+                using (ZipArchive zip = new ZipArchive(payload, ZipArchiveMode.Read, true))
+                {
+                    bool launcher = false;
+                    int index = 0;
+                    foreach (ZipArchiveEntry entry in zip.Entries)
+                    {
+                        index++;
+                        string name = entry.FullName.Replace('\\', '/');
+                        if (name.Length == 0) continue;
+                        string path = Path.GetFullPath(Path.Combine(root, name));
+                        if (name.IndexOf(':') >= 0 || name.StartsWith("/") ||
+                            !path.StartsWith(root, StringComparison.OrdinalIgnoreCase) ||
+                            Array.IndexOf(name.Split('/'), "..") >= 0)
+                            throw new InvalidDataException("Некорректный путь в архиве.");
+                        if (name.EndsWith("/")) { Directory.CreateDirectory(path); continue; }
+                        if (name.Equals(SetupInfo.LauncherName, StringComparison.OrdinalIgnoreCase)) launcher = true;
+                        if (name.StartsWith("config/", StringComparison.OrdinalIgnoreCase) && File.Exists(path))
+                            continue;
+
+                        Directory.CreateDirectory(Path.GetDirectoryName(path));
+                        FileUpdate change = new FileUpdate { Path = path, Temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp" };
+                        changes.Add(change);
+                        using (Stream input = entry.Open())
+                        using (FileStream file = File.Open(change.Temporary, FileMode.CreateNew, FileAccess.Write))
+                        {
+                            input.CopyTo(file);
+                            if (file.Length != entry.Length) throw new InvalidDataException("Архив повреждён.");
+                        }
+                        if (progress != null)
+                            progress(index * 90 / zip.Entries.Count, "Распаковка: " + Path.GetFileName(path));
+                    }
+                    if (!launcher) throw new InvalidDataException("Не найден лаунчер.");
+                }
+            }
+
+            if (progress != null) progress(95, "Обновление файлов…");
+            foreach (FileUpdate change in changes)
+            {
+                if (File.Exists(change.Path))
+                {
+                    change.Backup = change.Temporary + ".bak";
+                    File.Replace(change.Temporary, change.Path, change.Backup);
+                }
+                else File.Move(change.Temporary, change.Path);
+                change.Applied = true;
+            }
+            complete = true;
+        }
+        finally
+        {
+            for (int i = changes.Count - 1; i >= 0; i--)
+            {
+                FileUpdate change = changes[i];
+                if (complete) ClearTemporary(change.Backup);
+                else if (change.Applied)
+                {
+                    try
+                    {
+                        if (change.Backup != null) File.Replace(change.Backup, change.Path, null);
+                        else File.Delete(change.Path);
+                    }
+                    catch { /* Keep the original .bak if restoration was blocked. */ }
+                }
+                ClearTemporary(change.Temporary);
+            }
         }
     }
 

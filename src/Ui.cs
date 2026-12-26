@@ -6,6 +6,42 @@ using System.Windows.Forms;
 
 namespace SuperD3Hud
 {
+    // Keep the native keyboard, focus and page-selection behaviour but paint
+    // the complete strip, including the area to the right of the last tab.
+    internal sealed class DarkTabs : TabControl
+    {
+        public DarkTabs(int width)
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint |
+                ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            SizeMode = TabSizeMode.Fixed;
+            ItemSize = new Size(width, 35);
+            SelectedIndexChanged += delegate { Invalidate(); };
+            GotFocus += delegate { Invalidate(); };
+            LostFocus += delegate { Invalidate(); };
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            e.Graphics.Clear(Ui.Bg);
+            for (int i = 0; i < TabCount; i++)
+            {
+                Rectangle r = GetTabRect(i);
+                bool active = SelectedIndex == i;
+                r.Inflate(-1, -1);
+                using (SolidBrush fill = new SolidBrush(active ? Ui.Panel2 : Ui.Panel))
+                    e.Graphics.FillRectangle(fill, r);
+                if (active)
+                    using (SolidBrush line = new SolidBrush(Ui.Accent))
+                        e.Graphics.FillRectangle(line, r.X, r.Bottom - 2, r.Width, 2);
+                TextRenderer.DrawText(e.Graphics, TabPages[i].Text, Ui.FontBold, r,
+                    active ? Ui.AccentHover : Ui.MutedColor, TextFormatFlags.HorizontalCenter |
+                    TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis);
+                if (active && Focused && ShowFocusCues) ControlPaint.DrawFocusRectangle(e.Graphics, r, Ui.Text, Ui.Panel2);
+            }
+        }
+    }
+
     public static class Ui
     {
         public static readonly Color Bg = Color.FromArgb(18, 15, 14);
@@ -13,10 +49,10 @@ namespace SuperD3Hud
         public static readonly Color Panel2 = Color.FromArgb(37, 31, 27);
         public static readonly Color Border = Color.FromArgb(74, 58, 40);
         public static readonly Color Text = Color.FromArgb(240, 234, 222);
-        public static readonly Color MutedColor = Color.FromArgb(168, 154, 136);
+        public static readonly Color MutedColor = Color.FromArgb(190, 175, 155);
         public static readonly Color Accent = Color.FromArgb(218, 158, 56);
         public static readonly Color AccentHover = Color.FromArgb(242, 186, 84);
-        public static readonly Color DangerColor = Color.FromArgb(204, 68, 58);
+        public static readonly Color DangerColor = Color.FromArgb(235, 114, 101);
         public static readonly Color Ok = Color.FromArgb(102, 196, 118);
 
         public static Font FontBody = new Font("Segoe UI", 9f);
@@ -347,7 +383,18 @@ namespace SuperD3Hud
             lv.HideSelection = false;
             lv.MultiSelect = false;
             lv.View = View.Details;
-            lv.OwnerDraw = false;
+            lv.OwnerDraw = true;
+            lv.DrawColumnHeader += delegate(object sender, DrawListViewColumnHeaderEventArgs args)
+            {
+                using (SolidBrush background = new SolidBrush(Panel))
+                    args.Graphics.FillRectangle(background, args.Bounds);
+                Rectangle text = args.Bounds;
+                text.Inflate(-5, 0);
+                TextRenderer.DrawText(args.Graphics, args.Header.Text, FontBold, text, AccentHover,
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine);
+            };
+            lv.DrawItem += delegate(object sender, DrawListViewItemEventArgs args) { args.DrawDefault = true; };
+            lv.DrawSubItem += delegate(object sender, DrawListViewSubItemEventArgs args) { args.DrawDefault = true; };
             SetDoubleBuffered(lv);
         }
 
@@ -394,6 +441,7 @@ namespace SuperD3Hud
             tip.AutoPopDelay = 12000;
             tip.ShowAlways = true;
             tip.SetToolTip(control, text);
+            control.Disposed += delegate { tip.Dispose(); };
         }
 
         /// <summary>

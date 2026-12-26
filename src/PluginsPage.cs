@@ -3,11 +3,13 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
 using System.Windows.Forms;
+using TurboEntry = SuperD3Hud.TurboHud.TurboPluginEntry;
 
 namespace SuperD3Hud
 {
     /// <summary>
-    /// Two kinds of plugins live here:
+    /// TurboHUD sources are compiled by the compatibility host.
+    /// The other tabs cover two additional kinds of plugins:
     ///
     /// * "Мои плагины" — plugins of SuperD3Hud itself. They are compiled and
     ///   executed by the launcher, so they work without any third-party HUD.
@@ -32,7 +34,14 @@ namespace SuperD3Hud
         private bool _localRefreshing;
 
         // TurboHUD compatibility plugins
-        private ListView _turboList;
+        private DataGridView _turboList;
+        private ComboBox _turboFilter;
+        private Button _resume;
+        private Timer _turboTimer;
+        private FlowLayoutPanel _turboBar;
+        private bool _compiling;
+        private TextBox _turboDetails;
+        private Label _turboName;
         private TextBox _turboSearch;
         private Label _turboSummary;
         private TurboHud.TurboPluginEntry _turboSelected;
@@ -60,6 +69,7 @@ namespace SuperD3Hud
             // toggling a plugin from that callback rebuilds the list and makes
             // Dispose throw.
             _disposed = true;
+            if (disposing && _turboTimer != null) _turboTimer.Dispose();
             base.Dispose(disposing);
         }
 
@@ -77,37 +87,25 @@ namespace SuperD3Hud
 
         private void Build()
         {
-            Panel header = Ui.Header("Плагины",
-                "Включайте и выключайте дополнения. В списке видно, что делает каждый плагин.");
-            header.Height = 100;
-            Label tip = Ui.Hint(
-                "Галочка слева включает и выключает плагин. Серые строки выключены, красные — не собрались. " +
-                "Подведите мышь к строке, чтобы прочитать полное описание.");
-            tip.Dock = DockStyle.Bottom;
-            tip.AutoSize = false;
-            tip.Height = 36;
-            tip.Padding = new Padding(2, 2, 0, 0);
-            header.Controls.Add(tip);
-            Controls.Add(header);
+            Controls.Add(Ui.Header("Плагины",
+                "Отметьте нужные дополнения. Подключайте только проверенные файлы .cs — они выполняются на вашем компьютере."));
 
-            TabControl tabs = new TabControl();
+            TabControl tabs = new DarkTabs(174);
             tabs.Dock = DockStyle.Fill;
-            tabs.Font = new Font("Segoe UI", 9.5f);
-            tabs.Padding = new Point(12, 5);
             tabs.Margin = new Padding(0, 8, 0, 0);
             Controls.Add(tabs);
             tabs.BringToFront();
 
-            TabPage local = new TabPage("Плагины SuperD3Hud");
+            TabPage local = new TabPage("SuperD3Hud");
             local.BackColor = Ui.Bg;
             local.Padding = new Padding(0, 8, 0, 0);
-            tabs.TabPages.Add(local);
             BuildLocalTab(local);
 
-            TabPage turbo = new TabPage("Плагины TurboHUD");
+            TabPage turbo = new TabPage("TurboHUD");
             turbo.BackColor = Ui.Bg;
             turbo.Padding = new Padding(0, 8, 0, 0);
             tabs.TabPages.Add(turbo);
+            tabs.TabPages.Add(local);
             BuildTurboTab(turbo);
 
             TabPage engine = new TabPage("Движок HUD");
@@ -484,185 +482,313 @@ namespace SuperD3Hud
 
         private void BuildTurboTab(TabPage host)
         {
-            Panel bar = new Panel();
+            host.Padding = new Padding(8, 10, 8, 4);
+            FlowLayoutPanel bar = _turboBar = Ui.Toolbar();
             bar.Dock = DockStyle.Top;
-            bar.Height = 40;
-            bar.BackColor = Color.Transparent;
-
             _turboSearch = Ui.Input();
-            _turboSearch.Width = 210;
+            _turboSearch.AccessibleName = "Найти плагин";
             _turboSearch.TextChanged += delegate { RefreshTurbo(); };
-            Ui.Tip(_turboSearch, "Поиск по названию, описанию и файлу плагина.");
-            Panel turboSearch = SearchBox(_turboSearch);
-            turboSearch.Location = new Point(0, 4);
-            bar.Controls.Add(turboSearch);
+            Ui.Tip(_turboSearch, "Поиск по классу, описанию или пути к файлу");
+            Panel search = SearchBox(_turboSearch);
+            search.Width = 237;
+            search.Margin = new Padding(0, 3, 6, 0);
+            bar.Controls.Add(search);
 
-            FlowLayoutPanel turboButtons = Ui.Toolbar();
-            turboButtons.Location = new Point(286, 4);
-            turboButtons.Controls.Add(Ui.Secondary("Перечитать", delegate { ReloadTurbo(); }));
-            turboButtons.Controls.Add(Ui.Secondary("Открыть папку", delegate { OpenTurboFolder(); }));
-            turboButtons.Controls.Add(Ui.Secondary("Импорт .cs", delegate { ImportTurbo(); }));
-            turboButtons.Controls.Add(Ui.Secondary("Импорт из TurboHUD", delegate { ImportFromTurboHUD(); }));
-            bar.Controls.Add(turboButtons);
-            host.Controls.Add(bar);
+            _turboFilter = Ui.Combo();
+            _turboFilter.Width = 157;
+            _turboFilter.Margin = new Padding(2, 5, 10, 4);
+            _turboFilter.AccessibleName = "Фильтр плагинов";
+            _turboFilter.Items.AddRange(new string[] { "Все плагины", "Включённые", "Отключённые",
+                "С ошибками", "Медленные", "Мои файлы .cs" });
+            _turboFilter.SelectedIndex = 0;
+            _turboFilter.SelectedIndexChanged += delegate { RefreshTurbo(); };
+            bar.Controls.Add(_turboFilter);
+            bar.Controls.Add(Ui.Secondary("Перечитать", async delegate { await ReloadTurbo(); }));
+            bar.Controls.Add(Ui.Secondary("Папка", delegate { OpenTurboFolder(); }));
+            bar.Controls.Add(Ui.Primary("Импорт .cs", delegate { ImportTurbo(); }));
+            bar.Controls.Add(Ui.Secondary("Из TurboHUD", delegate { ImportFromTurboHUD(); }));
 
-            _turboSummary = Ui.Muted("Плагины TurboHUD не найдены.");
-            _turboSummary.Dock = DockStyle.Bottom;
-            _turboSummary.Height = 26;
-            _turboSummary.Padding = new Padding(2, 6, 0, 0);
-            if (_main.TurboRuntime != null) Ui.Tip(_turboSummary, "Папка: " + _main.TurboRuntime.Folder);
+            _turboSummary = Ui.Muted("");
+            _turboSummary.AutoSize = false;
+            _turboSummary.Dock = DockStyle.Top;
+            _turboSummary.Height = 35;
+            _turboSummary.TextAlign = ContentAlignment.MiddleLeft;
+            _turboSummary.AutoEllipsis = true;
+
+            _turboList = new DataGridView();
+            DataGridView grid = _turboList;
+            Ui.StyleGrid(grid);
+            Ui.SetDoubleBuffered(grid);
+            grid.Dock = DockStyle.Fill;
+            grid.ReadOnly = true;
+            grid.MultiSelect = false;
+            grid.AllowUserToAddRows = grid.AllowUserToDeleteRows = false;
+            grid.AllowUserToOrderColumns = false;
+            grid.ColumnHeadersHeightSizeMode = DataGridViewColumnHeadersHeightSizeMode.DisableResizing;
+            grid.ColumnHeadersHeight = 31;
+            grid.RowTemplate.Height = 28;
+            grid.CellBorderStyle = DataGridViewCellBorderStyle.None;
+            grid.ColumnHeadersBorderStyle = DataGridViewHeaderBorderStyle.None;
+            grid.ColumnHeadersDefaultCellStyle.BackColor = Ui.Panel2;
+            grid.ColumnHeadersDefaultCellStyle.ForeColor = Ui.AccentHover;
+            grid.DefaultCellStyle.BackColor = Ui.Panel;
+            grid.AlternatingRowsDefaultCellStyle.BackColor = Color.FromArgb(32, 27, 23);
+            grid.DefaultCellStyle.Padding = new Padding(4, 0, 4, 0);
+            grid.Columns.Add(new DataGridViewCheckBoxColumn { Name = "Enabled", HeaderText = "Вкл.",
+                Width = 49, AutoSizeMode = DataGridViewAutoSizeColumnMode.None, FlatStyle = FlatStyle.Flat });
+            grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Plugin", HeaderText = "Плагин", FillWeight = 42, MinimumWidth = 160 });
+            grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "State", HeaderText = "Состояние",
+                Width = 119, AutoSizeMode = DataGridViewAutoSizeColumnMode.None });
+            grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Cost", HeaderText = "p95, мс",
+                Width = 82, AutoSizeMode = DataGridViewAutoSizeColumnMode.None,
+                ToolTipText = "Время самого медленного обработчика. 95% из последних 128 вызовов заняли не больше указанного времени." });
+            grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Purpose", HeaderText = "Назначение", FillWeight = 58, MinimumWidth = 115 });
+            foreach (DataGridViewColumn col in grid.Columns) col.SortMode = DataGridViewColumnSortMode.NotSortable;
+            grid.CellClick += delegate(object sender, DataGridViewCellEventArgs e)
+            {
+                if (e.ColumnIndex == 0 && e.RowIndex >= 0) ToggleTurbo(grid.Rows[e.RowIndex].Tag as TurboEntry);
+            };
+            grid.KeyDown += delegate(object sender, KeyEventArgs e)
+            {
+                if (e.KeyCode != Keys.Space || grid.CurrentRow == null) return;
+                e.Handled = e.SuppressKeyPress = true;
+                ToggleTurbo(grid.CurrentRow.Tag as TurboEntry);
+            };
+            grid.SelectionChanged += delegate { ShowTurbo(); };
+            grid.CurrentCellChanged += delegate { ShowTurbo(); };
+
+            Panel detail = Ui.Card();
+            detail.Dock = DockStyle.Bottom;
+            detail.Height = 104;
+            detail.Padding = new Padding(10, 5, 10, 8);
+            Panel line = new Panel { Dock = DockStyle.Top, Height = 35 };
+            _turboName = Ui.State("", Ui.AccentHover);
+            _turboName.AutoSize = false;
+            _turboName.Font = Ui.FontBold;
+            _turboName.TextAlign = ContentAlignment.MiddleLeft;
+            _turboName.AutoEllipsis = true;
+            _turboName.Dock = DockStyle.Fill;
+            _resume = Ui.Secondary("Повторить после ошибок", delegate
+            {
+                if (_main.TurboRuntime == null) return;
+                _main.TurboRuntime.ResumeSuspendedHooks();
+                RefreshTurbo();
+                _main.SetStatus("Приостановленные обработчики запущены повторно.");
+            });
+            _resume.Dock = DockStyle.Right;
+            line.Controls.Add(_turboName);
+            line.Controls.Add(_resume);
+            _turboDetails = Ui.Input();
+            _turboDetails.Dock = DockStyle.Fill;
+            _turboDetails.ReadOnly = true;
+            _turboDetails.Multiline = true;
+            _turboDetails.ScrollBars = ScrollBars.None;
+            _turboDetails.BorderStyle = BorderStyle.None;
+            _turboDetails.BackColor = detail.BackColor;
+            detail.Controls.Add(_turboDetails);
+            detail.Controls.Add(line);
+            host.Controls.Add(grid);
+            host.Controls.Add(detail);
             host.Controls.Add(_turboSummary);
-
-            _turboList = new ListView();
-            _turboList.Dock = DockStyle.Fill;
-            _turboList.Columns.Add("Плагин", 190);
-            _turboList.Columns.Add("Состояние", 90);
-            _turboList.Columns.Add("Что делает", 320);
-            _turboList.CheckBoxes = true;
-            _turboList.ShowItemToolTips = true;
-            Ui.StyleListView(_turboList);
-            _turboList.SelectedIndexChanged += delegate { ShowTurbo(); };
-            _turboList.ItemChecked += delegate(object sender, ItemCheckedEventArgs e) { TurboChecked(e); };
-            host.Controls.Add(_turboList);
-            _turboList.BringToFront();
-
-            Label note = Ui.Hint(
-                "Это .cs-плагины для публичного API TurboHUD: SuperD3Hud компилирует их сам. " +
-                "Галочка включает и выключает плагин, состояние запоминается. Если экран перегружен, " +
-                "выключите лишние. Папка: plugins-turbohud рядом с программой.");
-            note.Dock = DockStyle.Bottom;
-            note.AutoSize = false;
-            note.Height = 44;
-            host.Controls.Add(note);
-
+            host.Controls.Add(bar);
+            _turboTimer = new Timer { Interval = 1000 };
+            _turboTimer.Tick += delegate { if (!_disposed && grid.Visible) RefreshTurbo(); };
+            _turboTimer.Start();
             RefreshTurbo();
+        }
+
+        private static bool BuiltIn(TurboEntry entry)
+        {
+            return (entry.RelativePath ?? "").StartsWith("Default:", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool IsSlow(TurboEntry entry)
+        {
+            return entry.Enabled && entry.WorstP95Ms > TurboHud.TurboHookState.SlowP95Ms;
+        }
+
+        private static string TurboState(TurboEntry entry)
+        {
+            if (!entry.Compiled || entry.Instance == null) return "Не загружен";
+            if (entry.Suspended) return "Часть на паузе";
+            if (entry.HasProblem) return "Ошибка";
+            if (!entry.Enabled) return "Отключён";
+            return IsSlow(entry) ? "Медленный" : "Включён";
         }
 
         public void RefreshTurbo()
         {
-            if (_turboList == null) return;
+            if (_disposed || _turboList == null || _turboRefreshing || _compiling) return;
             TurboHud.TurboHostRuntime runtime = _main.TurboRuntime;
             if (runtime == null)
             {
-                _turboList.Items.Clear();
                 _turboSummary.Text = "Хост TurboHUD не запущен.";
                 return;
             }
-
-            List<TurboHud.TurboPluginEntry> entries = runtime.Plugins;
-            string keepPath = _turboSelected == null ? null : _turboSelected.RelativePath;
-            string filter = _turboSearch == null ? "" : _turboSearch.Text.Trim();
-
             _turboRefreshing = true;
             try
             {
-                _turboList.BeginUpdate();
-                _turboList.Items.Clear();
-
-                int enabled = 0;
-                int broken = 0;
-                int shown = 0;
-                foreach (TurboHud.TurboPluginEntry entry in entries)
+                List<TurboEntry> entries = runtime.Plugins;
+                List<TurboEntry> show = new List<TurboEntry>();
+                string filter = _turboSearch.Text.Trim();
+                int category = _turboFilter.SelectedIndex;
+                int errors = 0, enabled = 0, slow = 0, suspended = 0;
+                foreach (TurboEntry entry in entries)
                 {
-                    if (entry.Enabled && entry.Compiled) enabled++;
-                    if (!entry.Compiled) broken++;
-                    string description = TurboDescription(entry);
-                    if (!Matches(filter, entry.ClassName, description, entry.RelativePath)) continue;
-
-                    ListViewItem item = new ListViewItem(entry.ClassName);
-                    item.SubItems.Add(!entry.Compiled ? "Ошибка" : (entry.Enabled ? "Включён" : "Отключён"));
-                    item.SubItems.Add(description);
-                    item.Tag = entry;
-                    item.Checked = entry.Compiled && entry.Enabled;
-                    item.ToolTipText = description;
-                    item.ForeColor = !entry.Compiled ? Ui.DangerColor
-                                    : (entry.Enabled ? Ui.Text : Ui.MutedColor);
-                    _turboList.Items.Add(item);
-                    shown++;
+                    bool active = entry.Compiled && entry.Instance != null && entry.Enabled;
+                    if (active) enabled++;
+                    if (entry.HasProblem) errors++;
+                    if (IsSlow(entry)) slow++;
+                    if (entry.Suspended) suspended++;
+                    if ((category == 1 && !active) || (category == 2 && active) ||
+                        (category == 3 && !entry.HasProblem) || (category == 4 && !IsSlow(entry)) ||
+                        (category == 5 && BuiltIn(entry))) continue;
+                    if (filter.Length > 0 && !Matches(filter, entry.ClassName, TurboDescription(entry),
+                        entry.RelativePath, entry.Error, entry.RuntimeStatus)) continue;
+                    show.Add(entry);
                 }
-                _turboList.EndUpdate();
+                if (category == 4) show.Sort(delegate(TurboEntry a, TurboEntry b) { return b.WorstP95Ms.CompareTo(a.WorstP95Ms); });
+                _resume.Visible = suspended > 0;
+                _turboSummary.Text = string.Format("Показано {0} из {1}      ·      Включено {2}      ·      С ошибками {3}      ·      Медленных {4}",
+                    show.Count, entries.Count, enabled, errors, slow);
 
-                _turboSummary.Text = string.Format(
-                    "Плагинов TurboHUD: {0}   Включено: {1}   С ошибками: {2}   Показано: {3}   Папка: {4}",
-                    entries.Count, enabled, broken, shown, Path.GetFileName(runtime.Folder));
-            }
-            finally
-            {
-                _turboRefreshing = false;
-            }
-
-            ListViewItem select = null;
-            if (keepPath != null)
-            {
-                foreach (ListViewItem item in _turboList.Items)
+                // Preserve focus, scroll position and the details selection on telemetry updates.
+                DataGridView grid = _turboList;
+                bool rebuild = grid.RowCount != show.Count;
+                for (int i = 0; !rebuild && i < show.Count; i++)
+                    rebuild = !object.ReferenceEquals(show[i], grid.Rows[i].Tag);
+                string keep = _turboSelected == null ? null : _turboSelected.StateKey;
+                int selected = 0;
+                int top = grid.IsHandleCreated ? grid.FirstDisplayedScrollingRowIndex : -1;
+                if (rebuild) grid.Rows.Clear();
+                for (int i = 0; i < show.Count; i++)
                 {
-                    TurboHud.TurboPluginEntry entry = item.Tag as TurboHud.TurboPluginEntry;
-                    if (entry != null && string.Equals(entry.RelativePath, keepPath, StringComparison.OrdinalIgnoreCase))
+                    TurboEntry entry = show[i];
+                    if (rebuild)
                     {
-                        select = item;
-                        break;
+                        grid.Rows.Add(false, entry.ClassName ?? Path.GetFileName(entry.RelativePath), "", "", TurboDescription(entry));
+                        grid.Rows[i].Tag = entry;
+                        if (entry.StateKey == keep) selected = i;
                     }
+                    DataGridViewRow row = grid.Rows[i];
+                    bool active = entry.Compiled && entry.Instance != null && entry.Enabled;
+                    string cost = !active || entry.WorstP95Ms <= 0f ? "—" :
+                        (entry.WorstP95Ms < 0.01f ? "< 0,01" : entry.WorstP95Ms.ToString("F2"));
+                    SetValue(row.Cells[0], active);
+                    SetValue(row.Cells[2], TurboState(entry));
+                    SetValue(row.Cells[3], cost);
+                    row.DefaultCellStyle.ForeColor = active ? Ui.Text : Ui.MutedColor;
+                    row.Cells[2].Style.ForeColor = entry.HasProblem ? Color.Salmon :
+                        !active ? Ui.MutedColor : IsSlow(entry) ? Ui.AccentHover : Ui.Ok;
+                    row.Cells[2].Style.SelectionForeColor = row.Cells[2].Style.ForeColor;
+                }
+                if (rebuild && show.Count > 0)
+                {
+                    grid.CurrentCell = grid.Rows[selected].Cells[1];
+                    if (top >= 0 && top <= selected && selected < top + grid.DisplayedRowCount(false))
+                        grid.FirstDisplayedScrollingRowIndex = top;
                 }
             }
-            if (select == null && _turboList.Items.Count > 0) select = _turboList.Items[0];
-            if (select != null && _turboList.SelectedItems.Count == 0) select.Selected = true;
+            finally { _turboRefreshing = false; }
+            ShowTurbo();
+        }
+
+        private static void SetValue(DataGridViewCell cell, object value)
+        {
+            if (!object.Equals(cell.Value, value)) cell.Value = value;
         }
 
         private void ShowTurbo()
         {
-            if (_turboList.SelectedItems.Count == 0)
+            if (_disposed || _turboRefreshing || _turboList == null || _turboName == null) return;
+            _turboSelected = _turboList.CurrentRow == null ? null : _turboList.CurrentRow.Tag as TurboEntry;
+            TurboEntry entry = _turboSelected;
+            if (entry == null)
             {
-                _turboSelected = null;
+                _turboName.Text = "Подходящих плагинов нет";
+                _turboDetails.Text = "Измените фильтр или очистите строку поиска.";
                 return;
             }
-            _turboSelected = _turboList.SelectedItems[0].Tag as TurboHud.TurboPluginEntry;
+            _turboName.Text = entry.ClassName + "    ·    " + TurboState(entry) + "    ·    " +
+                (BuiltIn(entry) ? "Встроенный" : entry.RelativePath);
+            string error = !string.IsNullOrEmpty(entry.Error) ? entry.Error : entry.RuntimeStatus;
+            _turboDetails.ForeColor = entry.HasProblem ? Color.Salmon : Ui.Text;
+            string body = TurboDescription(entry);
+            if (!string.IsNullOrEmpty(error)) body = error + Environment.NewLine + body;
+            if (body != _turboDetails.Text)
+            {
+                _turboDetails.ScrollBars = entry.HasProblem || body.Length > 220 ? ScrollBars.Vertical : ScrollBars.None;
+                _turboDetails.Text = body;
+            }
         }
 
-        private void TurboChecked(ItemCheckedEventArgs e)
+        private void ToggleTurbo(TurboEntry entry)
         {
-            TurboHud.TurboHostRuntime runtime = _main.TurboRuntime;
-            if (_disposed || _main.IsShuttingDown || _turboRefreshing || runtime == null) return;
-
-            TurboHud.TurboPluginEntry entry = e.Item == null ? null : e.Item.Tag as TurboHud.TurboPluginEntry;
-            if (entry == null) return;
-
-            if (!entry.Compiled)
+            if (_disposed || _compiling || _turboRefreshing || entry == null || _main.TurboRuntime == null) return;
+            if (!entry.Compiled || entry.Instance == null)
             {
-                _turboRefreshing = true;
-                try { e.Item.Checked = false; }
-                finally { _turboRefreshing = false; }
-                MessageBox.Show(this, "Плагин не собрался: " + (entry.Error ?? "неизвестно"),
-                    "Плагин TurboHUD", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                _main.SetStatus("Плагин не загружен. Причина указана под списком.");
                 return;
             }
-            if (entry.Enabled == e.Item.Checked) return;
-
             try
             {
-                runtime.SetEnabled(entry, e.Item.Checked);
-                _main.Log((e.Item.Checked ? "Включён" : "Отключён") + " плагин TurboHUD: " + entry.ClassName);
-                _main.SetStatus(e.Item.Checked ? "Плагин TurboHUD включён." : "Плагин TurboHUD отключён.");
+                _main.TurboRuntime.SetEnabled(entry, !entry.Enabled);
+                _main.ApplyHudSettings();
+                _main.SetStatus(entry.ClassName + (entry.Enabled ? " включён." : " отключён."));
+                // Customizers can change any peer. Recreate the graph to remove
+                // all their previous effects, including Order and decorators.
+                if (entry.Instance is Turbo.Plugins.ICustomizer && IsHandleCreated)
+                {
+                    BeginInvoke(new MethodInvoker(StartTurbo));
+                    return;
+                }
             }
             catch (Exception ex)
             {
                 MessageBox.Show(this, ex.Message, "Плагин TurboHUD", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
-            RefreshTurbo();
+            // Filters can remove the clicked row. Finish the native click first.
+            if (!_disposed && IsHandleCreated) BeginInvoke(new MethodInvoker(RefreshTurbo));
         }
 
-        private void ReloadTurbo()
+        internal async void StartTurbo()
+        {
+            await ReloadTurbo();
+        }
+
+        private async System.Threading.Tasks.Task<bool> ReloadTurbo()
         {
             TurboHud.TurboHostRuntime runtime = _main.TurboRuntime;
-            if (runtime == null) return;
+            if (runtime == null || _compiling || _disposed) return false;
+            _compiling = true;
+            _turboSummary.Text = "Компиляция плагинов TurboHUD…";
+            _turboBar.Enabled = false;
             try
             {
-                runtime.Load();
-                RefreshTurbo();
-                _main.SetStatus("Плагины TurboHUD перечитаны.");
+                var compiled = await System.Threading.Tasks.Task.Run(() => runtime.CompileSources());
+                if (_disposed || _main.IsDisposed || _main.TurboRuntime != runtime) return false;
+                runtime.Install(compiled);
+                _main.ApplyHudSettings();
+                _main.SetStatus("Плагины TurboHUD загружены.");
+                return true;
             }
             catch (Exception ex)
             {
-                MessageBox.Show(this, ex.Message, "Плагины TurboHUD", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                if (!_disposed)
+                {
+                    _main.Log("TurboHUD · " + ex.Message);
+                    _main.SetStatus("Ошибка загрузки плагинов. " + ex.Message);
+                }
+                return false;
+            }
+            finally
+            {
+                _compiling = false;
+                if (!_disposed)
+                {
+                    _turboBar.Enabled = true;
+                    RefreshTurbo();
+                }
             }
         }
 
@@ -674,7 +800,7 @@ namespace SuperD3Hud
             catch { }
         }
 
-        private void ImportTurbo()
+        private async void ImportTurbo()
         {
             TurboHud.TurboHostRuntime runtime = _main.TurboRuntime;
             if (runtime == null) return;
@@ -682,24 +808,14 @@ namespace SuperD3Hud
             using (OpenFileDialog dlg = new OpenFileDialog())
             {
                 dlg.Title = "Импорт плагина TurboHUD";
-                dlg.Filter = "C# плагины (*.cs)|*.cs|Все файлы|*.*";
+                dlg.Filter = "C# плагины (*.cs)|*.cs";
                 dlg.Multiselect = true;
                 if (dlg.ShowDialog(this) != DialogResult.OK) return;
 
                 try
                 {
-                    string folder = runtime.Folder;
-                    Directory.CreateDirectory(folder);
-                    int count = 0;
-                    foreach (string file in dlg.FileNames)
-                    {
-                        string dest = Path.Combine(folder, Path.GetFileName(file));
-                        File.Copy(file, dest, true);
-                        _main.Log("Импортирован плагин TurboHUD: " + Path.GetFileName(file));
-                        count++;
-                    }
-                    ReloadTurbo();
-                    _main.SetStatus("Импортировано плагинов: " + count);
+                    string[] files = dlg.FileNames;
+                    await ImportSources(runtime, null, files);
                 }
                 catch (Exception ex)
                 {
@@ -740,7 +856,7 @@ namespace SuperD3Hud
             return "";
         }
 
-        private void ImportFromTurboHUD()
+        private async void ImportFromTurboHUD()
         {
             TurboHud.TurboHostRuntime runtime = _main.TurboRuntime;
             if (runtime == null) return;
@@ -780,39 +896,43 @@ namespace SuperD3Hud
 
             try
             {
-                string targetFolder = runtime.Folder;
-                Directory.CreateDirectory(targetFolder);
-
-                string[] csFiles = Directory.GetFiles(sourceDir, "*.cs", SearchOption.AllDirectories);
-                if (csFiles.Length == 0)
-                {
-                    MessageBox.Show(this, "В выбранной папке нет .cs файлов.", "Импорт", MessageBoxButtons.OK, MessageBoxIcon.Information);
-                    return;
-                }
-
-                int copied = 0;
-                foreach (string src in csFiles)
-                {
-                    string relative = src.Substring(sourceDir.Length).TrimStart(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-                    string dest = Path.Combine(targetFolder, relative);
-                    string destSubDir = Path.GetDirectoryName(dest);
-                    if (!string.IsNullOrEmpty(destSubDir) && !Directory.Exists(destSubDir))
-                        Directory.CreateDirectory(destSubDir);
-
-                    File.Copy(src, dest, true);
-                    copied++;
-                }
-
-                ReloadTurbo();
-                _main.SetStatus("Импортировано из TurboHUD: " + copied + " файлов.");
-                MessageBox.Show(this,
-                    "Успешно скопировано файлов: " + copied + "\nв папку: " + targetFolder,
-                    "Импорт завершён", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                await ImportSources(runtime, sourceDir, null);
             }
             catch (Exception ex)
             {
                 MessageBox.Show(this, "Ошибка импорта: " + ex.Message, "Импорт", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
+        }
+
+        private async System.Threading.Tasks.Task ImportSources(TurboHud.TurboHostRuntime runtime,
+            string source, string[] files)
+        {
+            if (_compiling || _disposed) return;
+            bool bundled = false;
+            foreach (TurboEntry entry in runtime.Plugins)
+                if (entry.RelativePath.StartsWith("Default:", StringComparison.OrdinalIgnoreCase))
+                { bundled = true; break; }
+            _compiling = true;
+            _turboBar.Enabled = false;
+            _turboSummary.Text = "Импорт плагинов TurboHUD…";
+            TurboHud.TurboPluginImport result;
+            try
+            {
+                result = await System.Threading.Tasks.Task.Run(delegate
+                {
+                    return TurboHud.TurboPluginImport.Copy(source, files, runtime.Folder, bundled);
+                });
+            }
+            finally
+            {
+                _compiling = false;
+                if (!_disposed) { _turboBar.Enabled = true; RefreshTurbo(); }
+            }
+            if (_disposed || !await ReloadTurbo()) return;
+            string status = "Скопировано файлов " + result.Copied + ", пропущено " + result.Skipped + ".";
+            if (result.Backups > 0) status += " Старые версии сохранены рядом как .bak.";
+            _main.Log(status);
+            _main.SetStatus(status);
         }
 
         private void ImportLocal()
@@ -974,7 +1094,7 @@ namespace SuperD3Hud
             right.Controls.Add(_detailPath);
             right.Controls.Add(_detailName);
 
-            TabControl tabs = new TabControl();
+            TabControl tabs = new DarkTabs(94);
             tabs.Dock = DockStyle.Fill;
             tabs.Font = new Font("Segoe UI", 9f);
             tabs.Padding = new Point(10, 4);

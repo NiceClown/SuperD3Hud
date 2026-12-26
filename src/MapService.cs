@@ -69,7 +69,6 @@ namespace SuperD3Hud
         // World the current polygons were built for, and the number of failed
         // geometry captures in a row. Both are touched by the worker only.
         private int _builtWorldId;
-        private bool _builtWorldFromPlayer;
         private int _captureFailures;
 
         // Build support is computed by the worker and only read by the UI.
@@ -99,8 +98,16 @@ namespace SuperD3Hud
         public void GetState(out List<MapPolygon> polygons, out MapPoint player,
                              out bool hasPlayer, out string status)
         {
+            int world;
+            GetState(out polygons, out player, out hasPlayer, out status, out world);
+        }
+
+        public void GetState(out List<MapPolygon> polygons, out MapPoint player,
+                             out bool hasPlayer, out string status, out int world)
+        {
             lock (_sync)
             {
+                world = _worldId;
                 polygons = _polygons;
                 player = _player;
                 hasPlayer = _hasPlayer;
@@ -466,8 +473,12 @@ namespace SuperD3Hud
                     if (!p.CachedFootprint && p.Approximate) approximate++;
                 int world = snapshot.PlayerWorldId != 0 ? snapshot.PlayerWorldId : (snapshot.Scenes.Count > 0 ? snapshot.Scenes[0].WorldId : 0);
 
+                // Only the capture worker publishes geometry. Compare outside
+                // the UI lock; changing worlds must invalidate even equal shapes.
+                if (world == _worldId && MapGeometry.SameFloor(_polygons, polygons))
+                    polygons = _polygons;
+
                 _builtWorldId = world;
-                _builtWorldFromPlayer = snapshot.PlayerWorldId != 0;
                 _captureFailures = 0;
                 lock (_sync)
                 {
@@ -557,17 +568,6 @@ namespace SuperD3Hud
             int playerWorld = snapshot.PlayerWorldId;
             if (ok && playerWorld != 0 && _builtWorldId != 0 && playerWorld != _builtWorldId)
             {
-                if (!_builtWorldFromPlayer)
-                {
-                    // The geometry was built without knowing the player's world
-                    // (its first scene's world was used), so the mismatch may be
-                    // a guess gone wrong rather than an area change: recapture
-                    // now and let that capture decide.
-                    _builtWorldFromPlayer = true;
-                    _builtWorldId = playerWorld;
-                    _nextSceneCapture = DateTime.MinValue;
-                    return;
-                }
                 ClearMapState();
                 SetStatus("Локация загружается...");
                 _nextSceneCapture = DateTime.MinValue;

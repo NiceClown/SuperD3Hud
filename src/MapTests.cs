@@ -20,6 +20,8 @@ namespace SuperD3Hud
         {
             int failures = 0;
 
+            OverlayTests.Run(check);
+
             // --- Projection ---------------------------------------------
             MapPoint origin = MapGeometry.Project(0, 0);
             check("projection of the origin is zero",
@@ -99,6 +101,18 @@ namespace SuperD3Hud
                     Math.Abs((maxX - minX) - 2.82842712) < 1e-4 &&
                     Math.Abs((maxY - minY) - 1.41421356) < 1e-4);
             }
+
+            snapshot.PlayerWorldId = 43;
+            check("old scene list cannot be projected onto a new world", MapGeometry.Build(snapshot).Count == 0);
+            snapshot.PlayerWorldId = 42;
+            check("geometry appears when player and scenes agree", MapGeometry.Build(snapshot).Count == 1);
+
+            foreach (int invalidId in new int[] { 0, -1 })
+            {
+                scene.WorldId = snapshot.PlayerWorldId = invalidId;
+                check("invalid world sentinel " + invalidId + " hides geometry", MapGeometry.Build(snapshot).Count == 0);
+            }
+            scene.WorldId = snapshot.PlayerWorldId = 42;
 
             // Two different worlds must not produce geometry.
             MapSnapshot mixed = new MapSnapshot();

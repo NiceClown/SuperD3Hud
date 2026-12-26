@@ -29,7 +29,7 @@ namespace SuperD3Hud.TurboHud
     public static class TurboPluginCompiler
     {
         private static readonly Regex _errorRegex = new Regex(
-            @"^(?<file>[^(]+)\((?<line>\d+)(?:,\d+)?\):\s*error\s*(?<id>[^:]+):\s*(?<msg>.*)$",
+            @"^(?<file>.+)\((?<line>\d+)(?:,\d+)?\):\s*(?:error|ошибка)\s*(?<id>[^:]+):\s*(?<msg>.*)$",
             RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
         public static List<TurboCompiledPlugin> CompileFolder(string folder, Action<string> log)
@@ -113,8 +113,10 @@ namespace SuperD3Hud.TurboHud
             List<TurboCompiledPlugin> results = new List<TurboCompiledPlugin>();
             List<string> currentFiles = new List<string>(fileList);
             string baseDir = AppDomain.CurrentDomain.BaseDirectory;
-            string tempDir = Path.Combine(baseDir, "temp_compiler");
-            try { Directory.CreateDirectory(tempDir); } catch { }
+            // Each compile owns a private directory. Never clean another instance's
+            // files (the GUI and --turbohud can compile at the same time).
+            string tempDir = Path.Combine(Path.GetTempPath(), "SuperD3Hud-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
 
             while (currentFiles.Count > 0)
             {
@@ -124,6 +126,9 @@ namespace SuperD3Hud.TurboHud
 
                 List<string> rspLines = new List<string>();
                 rspLines.Add("/nologo");
+                rspLines.Add("/fullpaths");
+                rspLines.Add("/utf8output");
+                rspLines.Add("/preferreduilang:en-US");
                 rspLines.Add("/target:library");
                 rspLines.Add("/platform:anycpu");
                 rspLines.Add("/optimize+");
@@ -159,7 +164,8 @@ namespace SuperD3Hud.TurboHud
                 try { File.WriteAllLines(rspPath, rspLines, Encoding.UTF8); }
                 catch (Exception ex)
                 {
-                    if (log != null) log("Cannot write response file: " + ex.Message);
+                    foreach (string file in currentFiles)
+                        results.Add(ErrorEntry(file, "Cannot write response file: " + ex.Message));
                     break;
                 }
 
@@ -168,6 +174,8 @@ namespace SuperD3Hud.TurboHud
                 psi.Arguments = "@\"" + rspPath + "\"";
                 psi.UseShellExecute = false;
                 psi.RedirectStandardOutput = true;
+                psi.StandardOutputEncoding = Encoding.UTF8;
+                psi.StandardErrorEncoding = Encoding.UTF8;
                 psi.RedirectStandardError = true;
                 psi.CreateNoWindow = true;
 
@@ -177,22 +185,29 @@ namespace SuperD3Hud.TurboHud
                 {
                     using (Process proc = Process.Start(psi))
                     {
-                        output = proc.StandardOutput.ReadToEnd() + "\n" + proc.StandardError.ReadToEnd();
+                        // Drain both pipes while the compiler runs. A blocking
+                        // ReadToEnd before WaitForExit made the timeout ineffective.
+                        var stdout = proc.StandardOutput.ReadToEndAsync();
+                        var stderr = proc.StandardError.ReadToEndAsync();
                         if (!proc.WaitForExit(30000))
                         {
                             try { proc.Kill(); } catch { }
                             exitCode = -2;
+                            output = "Компиляция заняла больше 30 секунд.";
                         }
                         else
                         {
                             exitCode = proc.ExitCode;
+                            if (!System.Threading.Tasks.Task.WaitAll(new System.Threading.Tasks.Task[] { stdout, stderr }, 3000))
+                                throw new TimeoutException("Не удалось получить вывод компилятора.");
+                            output = stdout.Result + Environment.NewLine + stderr.Result;
                         }
                     }
                 }
                 catch (Exception ex)
                 {
-                    if (log != null) log("Roslyn compiler execution failed: " + ex.Message);
-                    break;
+                    output = "Roslyn compiler execution failed: " + ex.Message;
+                    exitCode = -1;
                 }
                 finally
                 {
@@ -209,7 +224,7 @@ namespace SuperD3Hud.TurboHud
 
                         foreach (Type type in asm.GetTypes())
                         {
-                            if (type.IsAbstract || !type.IsClass) continue;
+                            if (type.IsAbstract || !type.IsClass || type.ContainsGenericParameters) continue;
                             if (!typeof(IPlugin).IsAssignableFrom(type)) continue;
 
                             string matchedFile = MatchFileForType(type.Name, currentFiles, fileContents);
@@ -222,7 +237,8 @@ namespace SuperD3Hud.TurboHud
                     }
                     catch (Exception ex)
                     {
-                        if (log != null) log("Failed to load compiled assembly: " + ex.Message);
+                        foreach (string file in currentFiles)
+                            results.Add(ErrorEntry(file, "Failed to load compiled assembly: " + ex.Message));
                     }
                     finally
                     {
@@ -233,6 +249,7 @@ namespace SuperD3Hud.TurboHud
                 }
                 else
                 {
+                    try { if (File.Exists(dllPath)) File.Delete(dllPath); } catch { }
                     Dictionary<string, StringBuilder> fileErrors = ParseErrors(output, currentFiles);
                     if (fileErrors.Count == 0)
                     {
@@ -271,8 +288,13 @@ namespace SuperD3Hud.TurboHud
                 }
             }
 
-            try { Directory.Delete(tempDir, true); } catch { }
+            try { Directory.Delete(tempDir, false); } catch { }
             return results;
+        }
+
+        private static TurboCompiledPlugin ErrorEntry(string file, string error)
+        {
+            return new TurboCompiledPlugin { FilePath = file, ClassName = Path.GetFileNameWithoutExtension(file), Error = error };
         }
 
         private static List<TurboCompiledPlugin> CompileBatchCodeDom(
@@ -294,7 +316,7 @@ namespace SuperD3Hud.TurboHud
                         Dictionary<string, string> cache = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
                         foreach (Type type in compiled.CompiledAssembly.GetTypes())
                         {
-                            if (type.IsAbstract || !type.IsClass) continue;
+                            if (type.IsAbstract || !type.IsClass || type.ContainsGenericParameters) continue;
                             if (!typeof(IPlugin).IsAssignableFrom(type)) continue;
 
                             string matched = MatchFileForType(type.Name, currentFiles, cache);
@@ -372,7 +394,7 @@ namespace SuperD3Hud.TurboHud
                     return f;
             }
 
-            string classToken = "class " + typeName;
+            string classToken = @"\bclass\s+@?" + Regex.Escape(typeName) + @"\b";
             foreach (string f in files)
             {
                 string text;
@@ -382,7 +404,7 @@ namespace SuperD3Hud.TurboHud
                     catch { text = ""; }
                     cache[f] = text;
                 }
-                if (text.IndexOf(classToken, StringComparison.OrdinalIgnoreCase) >= 0)
+                if (Regex.IsMatch(text, classToken, RegexOptions.CultureInvariant))
                     return f;
             }
 
@@ -414,7 +436,7 @@ namespace SuperD3Hud.TurboHud
                             dict[fullFile] = sb;
                         }
                         if (sb.Length > 0) sb.Append("; ");
-                        sb.Append("line ").Append(lineNo).Append(": ").Append(msg);
+                        sb.Append(m.Groups["id"].Value).Append(" · строка ").Append(lineNo).Append(" · ").Append(msg);
                     }
                 }
             }
@@ -423,13 +445,18 @@ namespace SuperD3Hud.TurboHud
 
         private static string FindMatchingFilePath(string rawFile, List<string> files)
         {
+            if (string.IsNullOrEmpty(rawFile)) return null;
             foreach (string f in files)
-            {
-                if (string.Equals(f, rawFile, StringComparison.OrdinalIgnoreCase) ||
-                    string.Equals(Path.GetFileName(f), Path.GetFileName(rawFile), StringComparison.OrdinalIgnoreCase))
-                    return f;
-            }
-            return null;
+                if (string.Equals(f, rawFile, StringComparison.OrdinalIgnoreCase)) return f;
+            // A basename is ambiguous in nested TurboHUD plugin folders.
+            string match = null;
+            foreach (string f in files)
+                if (string.Equals(Path.GetFileName(f), Path.GetFileName(rawFile), StringComparison.OrdinalIgnoreCase))
+                {
+                    if (match != null) return null;
+                    match = f;
+                }
+            return match;
         }
 
         private static CompilerParameters CreateCompilerParameters()

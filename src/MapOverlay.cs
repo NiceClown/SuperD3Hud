@@ -5,6 +5,7 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
+using System.Threading;
 using System.Windows.Forms;
 
 namespace SuperD3Hud
@@ -23,6 +24,7 @@ namespace SuperD3Hud
     {
         public bool Enabled { get; set; }
         public bool ShowMinimap { get; set; }
+        public bool ShowBossDirection { get; set; }
         public bool ShowPanel { get; set; }
         public double Scale { get; set; }
         public double OffsetX { get; set; }
@@ -40,14 +42,19 @@ namespace SuperD3Hud
         /// </summary>
         public bool Configured { get; set; }
 
-        /// <summary>Draw the map on the full-screen map that opens with M.</summary>
+        /// <summary>Draw over the native local area map.</summary>
         public bool ShowLargeMap { get; set; }
         /// <summary>Scale of the large map relative to the native minimap.</summary>
         public double LargeScale { get; set; }
         public double LargeOffsetX { get; set; }
         public double LargeOffsetY { get; set; }
         /// <summary>Follow the game's map key instead of a manual toggle.</summary>
-        public bool LargeAuto { get; set; }
+        public bool LargeAuto
+        {
+            get { return DetectionMode != MapDetectionMode.Manual; }
+            set { DetectionMode = value ? MapDetectionMode.Visual : MapDetectionMode.Manual; }
+        }
+        public MapDetectionMode DetectionMode { get; set; }
         /// <summary>
         /// Fit the whole explored map to the screen instead of matching the
         /// game zoom. When it is off the map follows the hero, exactly like
@@ -67,6 +74,7 @@ namespace SuperD3Hud
             // change, not something that must be switched on first.
             Enabled = true;
             ShowMinimap = true;
+            ShowBossDirection = true;
             ShowPanel = false;
             Scale = 1.0;
             OffsetX = 0;
@@ -99,6 +107,7 @@ namespace SuperD3Hud
             {
                 Enabled = Enabled,
                 ShowMinimap = ShowMinimap,
+                ShowBossDirection = ShowBossDirection,
                 ShowPanel = ShowPanel,
                 Scale = Scale,
                 OffsetX = OffsetX,
@@ -113,7 +122,7 @@ namespace SuperD3Hud
                 LargeScale = LargeScale,
                 LargeOffsetX = LargeOffsetX,
                 LargeOffsetY = LargeOffsetY,
-                LargeAuto = LargeAuto,
+                DetectionMode = DetectionMode,
                 LargeFit = LargeFit,
                 LargeFollow = LargeFollow
             };
@@ -138,8 +147,6 @@ namespace SuperD3Hud
         private const int GWL_EXSTYLE = -20;
         private const int ULW_ALPHA = 0x00000002;
         private const int AC_SRC_ALPHA = 0x00000001;
-        private const int SWP_NOACTIVATE = 0x0010;
-        private const int SWP_SHOWWINDOW = 0x0040;
 
         private const int DIB_RGB_COLORS = 0;
 
@@ -166,9 +173,6 @@ namespace SuperD3Hud
             IntPtr hWnd, IntPtr hdcDst, ref POINT pptDst, ref SIZE psize,
             IntPtr hdcSrc, ref POINT pptSrc, int crKey, ref BLENDFUNCTION pblend, int dwFlags);
 
-        [DllImport("user32.dll")]
-        private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter,
-            int x, int y, int cx, int cy, int uFlags);
 
         [DllImport("user32.dll")]
         private static extern IntPtr GetDC(IntPtr hWnd);
@@ -238,13 +242,36 @@ namespace SuperD3Hud
         private readonly Stopwatch _animWatch = Stopwatch.StartNew();
         private double _lastAnimRedrawSec = -1.0;
 
-        // Cached world-space rasterized silhouette bitmaps (separate per view mode).
-        private readonly SilhouetteCache _minimapCache = new SilhouetteCache();
-        private readonly SilhouetteCache _largeCache = new SilhouetteCache();
-        private readonly SilhouetteCache _panelCache = new SilhouetteCache();
+        // Each live window owns one view. Preview callers can still switch
+        // views on a single instance without creating any Win32 handles.
+        private readonly MapOverlayMode? _view;
+        private bool DrawMini { get { return _settings.ShowMinimap && _view != MapOverlayMode.Panel; } }
+        private bool DrawFloating { get { return _settings.ShowPanel && _view != MapOverlayMode.Minimap; } }
+        private readonly RasterSlot _floor = new RasterSlot();
+        private bool _liveRender;
+        private int _world;
+
+        internal MapOverlay(MapSettings settings, MapOverlayMode view) : this(settings, false)
+        {
+            _view = view;
+        }
+
+        internal void SetWorld(int world)
+        {
+            if (_world == world) return;
+            _world = world;
+            _floor.Invalidate();
+            _miniFloor = null;
+            _monsterDisplay.Clear();
+            _lootDisplay.Clear();
+            _lastMarkerSmoothSec = -1;
+            _markersDirty = true;
+        }
 
         // Reusable minimap compositing buffer + precomputed rounded vignette edge mask.
         private Bitmap _minimapBuffer;
+        private SilhouetteCache _miniFloor;
+        private int _miniX, _miniY;
         private int _minimapBufferW;
         private int _minimapBufferH;
         private int[] _minimapPixels;
@@ -255,6 +282,21 @@ namespace SuperD3Hud
 
         // Track rendered settings so slider changes repaint immediately even when static.
         private int _renderedOpacity = -1;
+        private float _reveal = 1f;
+        internal int EffectiveOpacity
+        {
+            get { return _reveal < 0f ? -1 : Clamp((int)Math.Round(_settings.Opacity * (double)_reveal), 0, 255); }
+        }
+
+        // A TurboHUD customizer controls only the terrain layer. Never change
+        // persisted settings or hide the user's markers and independent panel.
+        internal void SetReveal(Turbo.Plugins.ISceneRevealController reveal)
+        {
+            if (reveal == null || _view == MapOverlayMode.Panel) _reveal = 1f;
+            else if (_largeMode) _reveal = reveal.MapEnabled ? reveal.MapOpacity : -1f;
+            else _reveal = reveal.MinimapEnabled ? reveal.MinimapOpacity : -1f;
+            if (_reveal == 0f) _reveal = -1f;
+        }
         private double _renderedScale = -1;
         private double _renderedLargeScale = -1;
         private double _renderedOffsetX;
@@ -263,6 +305,7 @@ namespace SuperD3Hud
         private double _renderedLargeOffsetY;
         private bool _renderedLargeFit;
         private bool _renderedShowMinimap;
+        private bool _renderedBossDirection;
         private bool _renderedShowPanel;
         private bool _renderedShowLargeMap;
 
@@ -280,6 +323,7 @@ namespace SuperD3Hud
         {
             if (settings != null) _settings = settings;
             _largeMode = largeMode;
+            LastError = "";
 
             FormBorderStyle = FormBorderStyle.None;
             ShowInTaskbar = false;
@@ -291,13 +335,23 @@ namespace SuperD3Hud
                      ControlStyles.AllPaintingInWmPaint | ControlStyles.ResizeRedraw, true);
         }
 
+        // Populate the layered surface before Show, including the first frame
+        // after focus or a world change. Preview rendering needs no HWND.
+        internal void PrepareSurface()
+        {
+            if (!IsHandleCreated) CreateHandle();
+            if (!Visible || ClientSize.Width != _surfaceWidth || ClientSize.Height != _surfaceHeight) _markersDirty = true;
+        }
+
+        protected override bool ShowWithoutActivation { get { return true; } }
+
         protected override CreateParams CreateParams
         {
             get
             {
                 CreateParams cp = base.CreateParams;
                 cp.ExStyle |= WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
-                if (_largeMode || _settings.PanelLocked) cp.ExStyle |= WS_EX_TRANSPARENT;
+                if (_largeMode || DrawMini || _settings.PanelLocked) cp.ExStyle |= WS_EX_TRANSPARENT;
                 return cp;
             }
         }
@@ -323,7 +377,7 @@ namespace SuperD3Hud
         {
             base.WndProc(ref m);
             if (m.Msg == WM_NCHITTEST && (int)m.Result == HTCLIENT &&
-                !_largeMode && _settings.ShowPanel && !_settings.PanelLocked)
+                !_largeMode && DrawFloating && !_settings.PanelLocked)
             {
                 m.Result = (IntPtr)HTCAPTION;
             }
@@ -357,7 +411,7 @@ namespace SuperD3Hud
                 && Math.Abs(_player.X - player.X) < 0.02
                 && Math.Abs(_player.Y - player.Y) < 0.02;
             bool sameStatus = _status == nextStatus;
-            bool sameSettings = _renderedOpacity == _settings.Opacity
+            bool sameSettings = _renderedOpacity == EffectiveOpacity
                 && Math.Abs(_renderedScale - _settings.Scale) < 1e-6
                 && Math.Abs(_renderedLargeScale - _settings.LargeScale) < 1e-6
                 && Math.Abs(_renderedOffsetX - _settings.OffsetX) < 1e-6
@@ -366,6 +420,7 @@ namespace SuperD3Hud
                 && Math.Abs(_renderedLargeOffsetY - _settings.LargeOffsetY) < 1e-6
                 && _renderedLargeFit == _settings.LargeFit
                 && _renderedShowMinimap == _settings.ShowMinimap
+                && _renderedBossDirection == _settings.ShowBossDirection
                 && _renderedShowPanel == _settings.ShowPanel
                 && _renderedShowLargeMap == _settings.ShowLargeMap;
 
@@ -376,10 +431,10 @@ namespace SuperD3Hud
 
             bool markersChanged = _markersDirty;
             _markersDirty = false;
-            if (sameList && samePlayer && sameStatus && sameSettings && !markersChanged && !AnimationDue())
+            if (sameList && samePlayer && sameStatus && sameSettings && !markersChanged && !_floor.Ready && !AnimationDue())
                 return;
 
-            _renderedOpacity = _settings.Opacity;
+            _renderedOpacity = EffectiveOpacity;
             _renderedScale = _settings.Scale;
             _renderedLargeScale = _settings.LargeScale;
             _renderedOffsetX = _settings.OffsetX;
@@ -388,6 +443,7 @@ namespace SuperD3Hud
             _renderedLargeOffsetY = _settings.LargeOffsetY;
             _renderedLargeFit = _settings.LargeFit;
             _renderedShowMinimap = _settings.ShowMinimap;
+            _renderedBossDirection = _settings.ShowBossDirection;
             _renderedShowPanel = _settings.ShowPanel;
             _renderedShowLargeMap = _settings.ShowLargeMap;
 
@@ -397,11 +453,14 @@ namespace SuperD3Hud
         /// <summary>True when animated markers or active hero state require a 60 Hz frame.</summary>
         private bool AnimationDue()
         {
-            if (_loot.Count == 0 && _interactive.Count == 0 && _monsters.Count == 0 && !_hasPlayer)
+            if (_polygons.Count == 0 || (_loot.Count == 0 && _interactive.Count == 0 && _monsters.Count == 0 && !_hasPlayer))
                 return false;
 
             double nowSec = _animWatch.Elapsed.TotalSeconds;
-            if (_lastAnimRedrawSec >= 0.0 && (nowSec - _lastAnimRedrawSec) * 1000.0 < 13.5)
+            // Movement bypasses this limiter. Do not upload an entire static
+            // screen at 60 Hz just to animate the small player halo.
+            double interval = _smoothing ? 13.5 : 48.0;
+            if (_lastAnimRedrawSec >= 0.0 && (nowSec - _lastAnimRedrawSec) * 1000.0 < interval)
                 return false;
             _lastAnimRedrawSec = nowSec;
             return true;
@@ -409,7 +468,7 @@ namespace SuperD3Hud
 
         /// <summary>
         /// Sets the monster and loot markers drawn on top of the map.
-        /// The lists are copied, so the caller may reuse its own arrays.
+        /// Published lists must stay immutable until replaced by the next snapshot.
         /// </summary>
         private bool _markersDirty;
 
@@ -419,6 +478,7 @@ namespace SuperD3Hud
         private readonly Dictionary<int, PointF> _monsterDisplay = new Dictionary<int, PointF>();
         private readonly Dictionary<int, PointF> _lootDisplay = new Dictionary<int, PointF>();
         private double _lastMarkerSmoothSec = -1.0;
+        private bool _smoothing;
 
         public void SetMarkers(List<Game.MonsterMarker> monsters, List<Game.LootMarker> loot)
         {
@@ -430,7 +490,7 @@ namespace SuperD3Hud
             {
                 PruneMonsters(m);
                 PruneLoot(l);
-                _markersDirty = true;
+                _markersDirty |= m.Count != 0 || l.Count != 0 || _monsters.Count != 0 || _loot.Count != 0;
             }
             _monsters = m;
             _loot = l;
@@ -483,6 +543,7 @@ namespace SuperD3Hud
             double nowSec = _animWatch.Elapsed.TotalSeconds;
             double dt = _lastMarkerSmoothSec >= 0.0 ? (nowSec - _lastMarkerSmoothSec) : 0.0;
             _lastMarkerSmoothSec = nowSec;
+            _smoothing = false;
 
             double alpha = (dt > 0.0 && dt <= 0.5)
                 ? (1.0 - Math.Exp(-dt / MarkerSmoothTauSec))
@@ -492,7 +553,7 @@ namespace SuperD3Hud
             for (int i = 0; i < _monsters.Count; i++)
             {
                 Game.MonsterMarker m = _monsters[i];
-                StepDisplayPoint(_monsterDisplay, m.Id, m.X, m.Y, alpha);
+                if (m.IsElite || m.IsBoss) StepDisplayPoint(_monsterDisplay, m.Id, m.X, m.Y, alpha);
             }
             for (int i = 0; i < _loot.Count; i++)
             {
@@ -501,7 +562,7 @@ namespace SuperD3Hud
             }
         }
 
-        private static void StepDisplayPoint(Dictionary<int, PointF> map, int id,
+        private void StepDisplayPoint(Dictionary<int, PointF> map, int id,
                                              float targetX, float targetY, double alpha)
         {
             PointF cur;
@@ -518,6 +579,7 @@ namespace SuperD3Hud
                 map[id] = new PointF(targetX, targetY);
                 return;
             }
+            _smoothing = true;
             map[id] = new PointF(cur.X + (float)(dx * alpha), cur.Y + (float)(dy * alpha));
         }
 
@@ -558,14 +620,20 @@ namespace SuperD3Hud
 
             try
             {
-                if (!EnsureSurface(width, height)) return;
+                if (!EnsureSurface(width, height))
+                {
+                    LastError = "Не удалось создать поверхность наложения.";
+                    return;
+                }
 
                 _lastAnimRedrawSec = _animWatch.Elapsed.TotalSeconds;
                 using (Graphics g = Graphics.FromImage(_surface))
                 {
                     g.Clear(Color.Transparent);
                     g.SmoothingMode = SmoothingMode.AntiAlias;
-                    Render(g, width, height);
+                    _liveRender = true;
+                    try { Render(g, width, height); }
+                    finally { _liveRender = false; }
                 }
 
                 if (!PushLayered(width, height))
@@ -684,9 +752,7 @@ namespace SuperD3Hud
             {
                 ReleaseSurface();
                 ReleaseMinimapBuffer();
-                _minimapCache.Release();
-                _largeCache.Release();
-                _panelCache.Release();
+                _floor.Invalidate();
             }
             base.Dispose(disposing);
         }
@@ -706,7 +772,7 @@ namespace SuperD3Hud
                 long value = style.ToInt64();
                 if (clickThrough) value |= WS_EX_TRANSPARENT;
                 else value &= ~WS_EX_TRANSPARENT;
-                SetExStyle(Handle, new IntPtr(value));
+                if (value != style.ToInt64()) SetExStyle(Handle, new IntPtr(value));
             }
             catch { }
         }
@@ -748,18 +814,8 @@ namespace SuperD3Hud
                 origin.Y = 0;
                 if (!ClientToScreen(hwnd, ref origin)) return false;
 
-                // The native minimap is a 350 unit square anchored to the top
-                // right corner of the game client area.
-                double scale = height / 1200.0;
-                double size = 350.0 * scale;
-                double left = origin.X + width - 1 - 377.0 * scale;
-                double top = origin.Y + 54.0 * scale;
-
-                screenRect = new Rectangle(
-                    (int)Math.Round(left),
-                    (int)Math.Round(top),
-                    (int)Math.Round(size),
-                    (int)Math.Round(size));
+                screenRect = MapProjection.MinimapBounds(width, height);
+                screenRect.Offset(origin.X, origin.Y);
                 return true;
             }
             catch { return false; }
@@ -860,7 +916,7 @@ namespace SuperD3Hud
 
             if (_polygons.Count == 0)
             {
-                if (_status.Length > 0 && _settings.ShowPanel)
+                if (_status.Length > 0 && DrawFloating)
                 {
                     using (SolidBrush b = new SolidBrush(Color.FromArgb(205, 16, 12, 10)))
                         g.FillRectangle(b, 4, 4, width - 8, 24);
@@ -872,9 +928,9 @@ namespace SuperD3Hud
                 return;
             }
 
-            if (_settings.ShowMinimap)
+            if (DrawMini)
                 DrawMinimap(g, width, height);
-            if (_settings.ShowPanel)
+            if (DrawFloating)
                 DrawPanel(g, width, height);
         }
 
@@ -885,48 +941,24 @@ namespace SuperD3Hud
         {
             if (_polygons.Count == 0) return;
 
-            double scale;
-            double originX;
-            double originY;
+            if (!_settings.LargeFit && !_hasPlayer) return;
+            MapProjection view = MapProjection.Large(width, height, _settings, _player, _polygons);
+            double scale = view.Scale;
+            if (scale <= 0.0001) return;
+            double originX = view.X, originY = view.Y;
+            // Keep the game's zoom controls legible, even at the top of the floor.
+            if (_liveRender) g.ExcludeClip(MapBannerProbe.Region(new Rectangle(0, 0, width, height)));
 
-            if (_settings.LargeFit)
+            SilhouetteCache cache = GetOrBuildSilhouette(scale, true, false);
+            if (cache != null && cache.Bitmap == null) return;
+            if (cache != null) DrawSilhouette(g, cache, originX, originY);
+            if (_hasPlayer)
             {
-                double fitScale, fitOffsetX, fitOffsetY;
-                MapOverlay.FitToScreen(_polygons, width, height, 60, out fitScale, out fitOffsetX, out fitOffsetY);
-                scale = fitScale * height / 1200.0;
-                originX = width / 2.0 + fitOffsetX;
-                originY = height / 2.0 + fitOffsetY;
-            }
-            else
-            {
-                if (!_hasPlayer) return;
-                double unit = height / 1200.0;
-                scale = unit * _settings.LargeScale;
-                if (scale <= 0.0001) return;
-                MapPoint center = MapGeometry.ToNative(MapGeometry.Project(_player.X, _player.Y));
-                originX = width / 2.0 + _settings.LargeOffsetX * unit - center.X * scale;
-                originY = height / 2.0 + _settings.LargeOffsetY * unit - center.Y * scale;
+                PointF me = view.Project(_player.X, _player.Y);
+                DrawPlayerMarker(g, me.X, me.Y, 6.2f, false);
             }
 
-            SilhouetteCache cache = GetOrBuildSilhouette(_largeCache, scale, true, false);
-            if (cache != null && cache.Bitmap != null)
-            {
-                DrawSilhouette(g, cache, originX, originY);
-
-                if (_hasPlayer)
-                {
-                    MapPoint me = MapGeometry.ToNative(MapGeometry.Project(_player.X, _player.Y));
-                    float px = (float)(originX + me.X * scale);
-                    float py = (float)(originY + me.Y * scale);
-                    DrawPlayerMarker(g, px, py, 6.2f, false);
-                }
-            }
-
-            Func<float, float, PointF> projectLarge = delegate(float wx, float wy)
-            {
-                MapPoint p = MapGeometry.ToNative(MapGeometry.Project(wx, wy));
-                return new PointF((float)(originX + p.X * scale), (float)(originY + p.Y * scale));
-            };
+            Func<float, float, PointF> projectLarge = delegate(float wx, float wy) { return view.Project(wx, wy); };
             float uiScale = Math.Max(0.85f, Math.Min(1.35f, height / 1080f));
             _placedLabels.Clear();
             DrawMarkers(g, projectLarge, 4.2f * uiScale, 1.08f * uiScale);
@@ -952,6 +984,7 @@ namespace SuperD3Hud
                 foreach (Game.InteractiveMarker marker in _interactive)
                 {
                     PointF p = project(marker.X, marker.Y);
+                    if (!g.IsVisible(p.X, p.Y)) continue;
                     bool exit = marker.Kind == "exit";
 
                     if (exit)
@@ -1025,8 +1058,9 @@ namespace SuperD3Hud
         /// </summary>
         public void SetInteractive(List<Game.InteractiveMarker> markers)
         {
+            if (ReferenceEquals(markers, _interactive) || (markers == null && _interactive.Count == 0)) return;
+            _markersDirty |= _interactive.Count != 0 || (markers != null && markers.Count != 0);
             _interactive = markers ?? new List<Game.InteractiveMarker>();
-            _markersDirty = true;
         }
 
         /// <summary>
@@ -1037,48 +1071,89 @@ namespace SuperD3Hud
         {
             if (!_hasPlayer) return;
 
-            double scale = width / 350.0 * _settings.Scale;
+            MapProjection view = MapProjection.Mini(new Rectangle(0, 0, width, height), _settings, _player);
+            double scale = view.Scale;
             if (scale <= 0.0001) return;
-            MapPoint center = MapGeometry.ToNative(MapGeometry.Project(_player.X, _player.Y));
-            double offsetX = _settings.OffsetX * width / 350.0;
-            double offsetY = _settings.OffsetY * width / 350.0;
-            double shiftX = width / 2.0 + offsetX - center.X * scale;
-            double shiftY = height / 2.0 + offsetY - center.Y * scale;
+            double shiftX = view.X, shiftY = view.Y;
 
-            SilhouetteCache cache = GetOrBuildSilhouette(_minimapCache, scale, true, true);
-            if (cache != null && cache.Bitmap != null)
+            SilhouetteCache cache = GetOrBuildSilhouette(scale, true, true);
+            if (cache != null && cache.Bitmap == null) return;
+            if (cache != null)
             {
                 if (EnsureMinimapBuffer(width, height))
                 {
-                    using (Graphics mg = Graphics.FromImage(_minimapBuffer))
+                    // The halo and monsters move independently of the cached
+                    // terrain. Reapply the vignette only after a pixel of motion.
+                    int x = (int)Math.Round(cache.OriginX + shiftX);
+                    int y = (int)Math.Round(cache.OriginY + shiftY);
+                    if (_miniFloor != cache || _miniX != x || _miniY != y)
                     {
-                        mg.Clear(Color.Transparent);
-                        DrawSilhouette(mg, cache, shiftX, shiftY);
+                        using (Graphics mg = Graphics.FromImage(_minimapBuffer))
+                        {
+                            mg.Clear(Color.Transparent);
+                            DrawSilhouette(mg, cache, shiftX, shiftY);
+                        }
+                        ApplyMinimapVignette();
+                        _miniFloor = cache;
+                        _miniX = x;
+                        _miniY = y;
                     }
-                    ApplyMinimapVignette();
                     g.DrawImageUnscaled(_minimapBuffer, 0, 0);
                 }
                 else
                 {
                     DrawSilhouette(g, cache, shiftX, shiftY);
                 }
-
-                float px = (float)(width / 2.0 + offsetX);
-                float py = (float)(height / 2.0 + offsetY);
-                float playerSize = Math.Max(4.2f, width * 0.0145f);
-                DrawPlayerMarker(g, px, py, playerSize, true);
             }
+            PointF hero = view.Project(_player.X, _player.Y);
+            float playerSize = Math.Max(4.2f, width * 0.0145f);
+            DrawPlayerMarker(g, hero.X, hero.Y, playerSize, true);
 
-            Func<float, float, PointF> project = delegate(float wx, float wy)
-            {
-                MapPoint p = MapGeometry.ToNative(MapGeometry.Project(wx, wy));
-                return new PointF(
-                    (float)(shiftX + p.X * scale),
-                    (float)(shiftY + p.Y * scale));
-            };
+            Func<float, float, PointF> project = delegate(float wx, float wy) { return view.Project(wx, wy); };
             _placedLabels.Clear();
+            if (_settings.ShowBossDirection) DrawBossDirection(g, width, height, hero, view);
             DrawMarkers(g, project, 2.6f, 0.85f);
             DrawInteractive(g, project, 3.4f, 0.9f);
+        }
+
+        internal static bool TryBossDirection(PointF hero, PointF boss, int width, int height,
+                                               out PointF point, out float angle)
+        {
+            point = PointF.Empty;
+            angle = 0;
+            if (width < 90 || height < 90 || (boss.X >= 0 && boss.X < width && boss.Y >= 0 && boss.Y < height))
+                return false;
+            const float margin = 17;
+            if (hero.X <= margin || hero.X >= width - margin || hero.Y <= margin || hero.Y >= height - margin)
+                hero = new PointF(width / 2f, height / 2f);
+            float dx = boss.X - hero.X, dy = boss.Y - hero.Y;
+            if (float.IsNaN(dx) || float.IsNaN(dy) || float.IsInfinity(dx) || float.IsInfinity(dy)) return false;
+            float tx = dx == 0 ? float.MaxValue : ((dx > 0 ? width - margin : margin) - hero.X) / dx;
+            float ty = dy == 0 ? float.MaxValue : ((dy > 0 ? height - margin : margin) - hero.Y) / dy;
+            float t = Math.Min(tx, ty);
+            point = new PointF(hero.X + dx * t, hero.Y + dy * t);
+            angle = (float)(Math.Atan2(dy, dx) * 180d / Math.PI);
+            return true;
+        }
+
+        private void DrawBossDirection(Graphics g, int width, int height, PointF hero, MapProjection view)
+        {
+            // The collector orders bosses by distance. Only point at a loaded
+            // living actor when its normal marker cannot be seen on the minimap.
+            if (_monsters.Count == 0) return;
+            Game.MonsterMarker boss = _monsters[0];
+            if (!boss.IsBoss || boss.Health <= 0f) return;
+            PointF target = view.Project(SmoothMonsterX(boss), SmoothMonsterY(boss));
+            PointF p;
+            float angle;
+            if (!TryBossDirection(hero, target, width, height, out p, out angle)) return;
+            DrawTriangle(g, p, 11f, angle, Color.FromArgb(240, 43, 12, 9));
+            DrawTriangle(g, p, 8f, angle, Color.FromArgb(255, 250, 87, 62));
+            float x = Math.Max(64, Math.Min(width - 64, p.X));
+            using (Font font = new Font("Segoe UI", 8f, FontStyle.Bold))
+                DrawClampedLabel(g, boss.BossCaption, font, x, p.Y - 12f, p.Y + 12f,
+                    Color.FromArgb(215, 30, 13, 11), Color.FromArgb(214, 191, 72, 50),
+                    Color.FromArgb(255, 255, 227, 198), _placedLabels);
         }
 
         /// <summary>
@@ -1147,46 +1222,186 @@ namespace SuperD3Hud
         private static void DrawSilhouette(Graphics g, SilhouetteCache cache, double shiftX, double shiftY)
         {
             if (cache == null || cache.Bitmap == null) return;
-            InterpolationMode prevInterp = g.InterpolationMode;
-            g.InterpolationMode = cache.CacheRatio > 1.05
-                ? InterpolationMode.HighQualityBilinear
-                : InterpolationMode.Bilinear;
-            try
+            // At native scale only a translated copy is required. Fractional
+            // DrawImage transforms forced GDI+ to resample the entire floor.
+            int x = (int)Math.Round(shiftX + cache.OriginX);
+            int y = (int)Math.Round(shiftY + cache.OriginY);
+            if (cache.CacheRatio == 1.0)
             {
-                float dx = (float)(shiftX + cache.OriginX);
-                float dy = (float)(shiftY + cache.OriginY);
-                float dw = (float)(cache.Bitmap.Width / cache.CacheRatio);
-                float dh = (float)(cache.Bitmap.Height / cache.CacheRatio);
-                g.DrawImage(cache.Bitmap, dx, dy, dw, dh);
+                g.DrawImageUnscaled(cache.Bitmap, x, y);
+                return;
             }
-            finally
+
+            RectangleF clip = g.VisibleClipBounds;
+            float ratio = (float)cache.CacheRatio;
+            RectangleF viewport = RectangleF.Intersect(clip, new RectangleF(x, y,
+                cache.Bitmap.Width / ratio, cache.Bitmap.Height / ratio));
+            if (viewport.Width <= 0 || viewport.Height <= 0) return;
+            g.DrawImage(cache.Bitmap, viewport, new RectangleF(
+                (viewport.X - x) * ratio, (viewport.Y - y) * ratio,
+                viewport.Width * ratio, viewport.Height * ratio), GraphicsUnit.Pixel);
+        }
+
+        private SilhouetteCache GetOrBuildSilhouette(double scale, bool useNative, bool isMinimap)
+        {
+            int opacity = EffectiveOpacity;
+            if (opacity < 0)
             {
-                g.InterpolationMode = prevInterp;
+                if (_floor.Ready) _floor.Invalidate();
+                return null;
+            }
+            return _floor.Get(_polygons, scale, opacity, useNative, isMinimap, _liveRender);
+        }
+
+        // No control, Graphics or mutable settings are shared with the worker.
+        // At most one build and the latest outstanding request per window.
+        // Only the UI thread ever draws or releases the published bitmap.
+        internal sealed class RasterSlot
+        {
+            private readonly object _gate = new object();
+            private SilhouetteCache _current, _active, _pending, _ready;
+            private bool _running;
+            private volatile bool _hasResult;
+            private readonly Action<SilhouetteCache> _build;
+            private SilhouetteCache _failed;
+            private long _retryAt;
+
+            internal RasterSlot() : this(BuildSilhouette) { }
+            internal RasterSlot(Action<SilhouetteCache> build) { _build = build; }
+            public bool Ready { get { return _hasResult; } }
+
+            internal SilhouetteCache Get(List<MapPolygon> polygons, double scale, int opacity,
+                                         bool native, bool mini, bool background)
+            {
+                if (_current != null && _current.Matches(polygons, scale, opacity, native, mini))
+                {
+                    if (_hasResult)
+                    {
+                        lock (_gate)
+                        {
+                            if (_ready != null) _ready.Release();
+                            _ready = null;
+                            _hasResult = false;
+                        }
+                    }
+                    return _current;
+                }
+                lock (_gate)
+                {
+                    if (_ready != null)
+                    {
+                        SilhouetteCache completed = _ready;
+                        _ready = null;
+                        _hasResult = false;
+                        if (completed.Matches(polygons, scale, opacity, native, mini))
+                        {
+                            if (completed.Error != null)
+                            {
+                                _failed = completed;
+                                _retryAt = Stopwatch.GetTimestamp() + Stopwatch.Frequency;
+                                throw new InvalidOperationException("Контуры карты. " + completed.Error.Message, completed.Error);
+                            }
+                            if (_current != null) _current.Release();
+                            _failed = null;
+                            _current = completed;
+                            return _current;
+                        }
+                        completed.Release();
+                    }
+
+                    if (background)
+                    {
+                        // Do not restart the same failed allocation every UI tick.
+                        // A different view or world is always eligible immediately.
+                        if (_failed != null && _failed.Matches(polygons, scale, opacity, native, mini) &&
+                            Stopwatch.GetTimestamp() < _retryAt)
+                            return _current != null && _current.MatchesView(scale, opacity, native, mini)
+                                ? _current : null;
+                        if (_active != null && _active.Matches(polygons, scale, opacity, native, mini))
+                            _pending = null;
+                        else if (_pending == null || !_pending.Matches(polygons, scale, opacity, native, mini))
+                        {
+                            _pending = new SilhouetteCache(polygons, scale, opacity, native, mini);
+                            if (!_running)
+                            {
+                                _running = true;
+                                ThreadPool.QueueUserWorkItem(BuildNext);
+                            }
+                        }
+                        // During streaming it is safe to show the previous floor
+                        // at the same scale, but never across a world change.
+                        return _current != null && _current.MatchesView(scale, opacity, native, mini)
+                            ? _current : null;
+                    }
+                }
+
+                var fresh = new SilhouetteCache(polygons, scale, opacity, native, mini);
+                try { BuildSilhouette(fresh); }
+                catch { fresh.Release(); throw; }
+                if (_current != null) _current.Release();
+                return _current = fresh;
+            }
+
+            private void BuildNext(object state)
+            {
+                while (true)
+                {
+                    SilhouetteCache work;
+                    lock (_gate)
+                    {
+                        if (_pending == null) { _running = false; return; }
+                        work = _active = _pending;
+                        _pending = null;
+                    }
+                    try { _build(work); }
+                    catch (Exception ex)
+                    {
+                        // Preserve the request key so the UI can report the failure
+                        // and retry it later, without publishing a partial bitmap.
+                        work.ReleaseBitmap();
+                        work.Error = ex;
+                    }
+                    lock (_gate)
+                    {
+                        if (ReferenceEquals(work, _active) && _pending == null)
+                        {
+                            if (_ready != null) _ready.Release();
+                            _ready = work;
+                            _hasResult = true;
+                        }
+                        else work.Release();
+                        _active = null;
+                    }
+                }
+            }
+
+            public void Invalidate()
+            {
+                lock (_gate)
+                {
+                    _pending = _active = _failed = null;
+                    if (_ready != null) _ready.Release();
+                    _ready = null;
+                    _hasResult = false;
+                }
+                if (_current != null) _current.Release();
+                _current = null;
             }
         }
 
-        private SilhouetteCache GetOrBuildSilhouette(SilhouetteCache cache, double scale,
-                                                     bool useNative, bool isMinimap)
+        private static void BuildSilhouette(SilhouetteCache cache)
         {
-            int opacity = Clamp(_settings.Opacity, 0, 255);
-            if (cache.Matches(_polygons, scale, opacity, useNative, isMinimap))
-                return cache;
-
-            cache.Release();
-            cache.Polygons = _polygons;
-            cache.PolygonCount = _polygons.Count;
-            cache.Scale = scale;
-            cache.Opacity = opacity;
-            cache.UseNative = useNative;
-            cache.IsMinimap = isMinimap;
-
+            List<MapPolygon> polygons = cache.Polygons;
+            double scale = cache.Scale;
+            bool useNative = cache.UseNative, isMinimap = cache.IsMinimap;
+            int opacity = cache.Opacity;
             double minX = double.MaxValue, minY = double.MaxValue;
             double maxX = double.MinValue, maxY = double.MinValue;
             int validCount = 0;
 
-            for (int i = 0; i < _polygons.Count; i++)
+            for (int i = 0; i < polygons.Count; i++)
             {
-                MapPolygon polygon = _polygons[i];
+                MapPolygon polygon = polygons[i];
                 if (polygon == null || polygon.CachedFootprint || polygon.Approximate) continue;
                 if (polygon.Points == null || polygon.Points.Length < 3) continue;
 
@@ -1204,7 +1419,7 @@ namespace SuperD3Hud
             }
 
             if (validCount == 0 || maxX <= minX || maxY <= minY)
-                return cache;
+                return;
 
             const int MaxCacheDim = 2048;
             const int SupersampleMaxDim = 1536;
@@ -1231,7 +1446,6 @@ namespace SuperD3Hud
             int wallD2Max = wallR * wallR;
             int shadowCoreD2Max = shadowCoreR * shadowCoreR;
             int shadowSoftD2Max = shadowSoftR * shadowSoftR;
-            byte clampDist = (byte)(shadowSoftR + 1);
             int pad = shadowSoftR + 2;
 
             int bmpW = Math.Max(1, (int)Math.Ceiling(extentW * cacheRatio) + pad * 2);
@@ -1259,9 +1473,9 @@ namespace SuperD3Hud
                     {
                         seamPen.LineJoin = LineJoin.Miter;
                         PointF[] quadBuf = new PointF[4];
-                        for (int i = 0; i < _polygons.Count; i++)
+                        for (int i = 0; i < polygons.Count; i++)
                         {
-                            MapPolygon polygon = _polygons[i];
+                            MapPolygon polygon = polygons[i];
                             if (polygon == null || polygon.CachedFootprint || polygon.Approximate) continue;
                             if (polygon.Points == null || polygon.Points.Length < 3) continue;
 
@@ -1319,25 +1533,39 @@ namespace SuperD3Hud
                 }
             }
 
-            byte[] hDist = new byte[pixelCount];
+            // Only a boundary pixel can be closest to a point outside the
+            // floor. Stamp the three circular bands there; keep the nearest
+            // band in the existing byte mask. Holes and diagonal walls retain
+            // the same Euclidean radii without scanning every empty pixel 9–15
+            // times or allocating a second full-size distance buffer.
             for (int y = 0; y < bmpH; y++)
             {
                 int row = y * bmpW;
-                byte d = clampDist;
                 for (int x = 0; x < bmpW; x++)
                 {
-                    int idx = row + x;
-                    if (mask[idx] != 0) d = 0;
-                    else if (d < clampDist) d++;
-                    hDist[idx] = d;
-                }
-                d = clampDist;
-                for (int x = bmpW - 1; x >= 0; x--)
-                {
-                    int idx = row + x;
-                    if (mask[idx] != 0) d = 0;
-                    else if (d < clampDist) d++;
-                    if (d < hDist[idx]) hDist[idx] = d;
+                    int index = row + x;
+                    if (mask[index] != 1) continue;
+                    if (x > 0 && x + 1 < bmpW && y > 0 && y + 1 < bmpH &&
+                        mask[index - 1] == 1 && mask[index + 1] == 1 &&
+                        mask[index - bmpW] == 1 && mask[index + bmpW] == 1) continue;
+
+                    int left = Math.Max(0, x - shadowSoftR), right = Math.Min(bmpW - 1, x + shadowSoftR);
+                    int top = Math.Max(0, y - shadowSoftR), bottom = Math.Min(bmpH - 1, y + shadowSoftR);
+                    for (int ny = top; ny <= bottom; ny++)
+                    {
+                        int dst = ny * bmpW;
+                        int dy2 = (ny - y) * (ny - y);
+                        for (int nx = left; nx <= right; nx++)
+                        {
+                            int pos = dst + nx;
+                            byte old = mask[pos];
+                            if (old == 1 || old == 2) continue;
+                            int d2 = (nx - x) * (nx - x) + dy2;
+                            if (d2 > shadowSoftD2Max) continue;
+                            byte band = (byte)(d2 <= wallD2Max ? 2 : d2 <= shadowCoreD2Max ? 3 : 4);
+                            if (old == 0 || band < old) mask[pos] = band;
+                        }
+                    }
                 }
             }
 
@@ -1349,48 +1577,8 @@ namespace SuperD3Hud
             int shadowCorePArgb = Premultiply(175, 14, 10, 7);
             int shadowSoftPArgb = Premultiply(85, 14, 10, 7);
 
-            Array.Clear(raw, 0, pixelCount);
-            for (int y = 0; y < bmpH; y++)
-            {
-                int row = y * bmpW;
-                int yMin = y - shadowSoftR; if (yMin < 0) yMin = 0;
-                int yMax = y + shadowSoftR; if (yMax >= bmpH) yMax = bmpH - 1;
-
-                for (int x = 0; x < bmpW; x++)
-                {
-                    int idx = row + x;
-                    if (mask[idx] != 0)
-                    {
-                        raw[idx] = floorPArgb;
-                        continue;
-                    }
-
-                    int minD2 = 1000;
-                    for (int ny = yMin; ny <= yMax; ny++)
-                    {
-                        int dy = ny - y;
-                        int dy2 = dy * dy;
-                        if (dy2 >= minD2) continue;
-                        byte dx = hDist[ny * bmpW + x];
-                        if (dx <= shadowSoftR)
-                        {
-                            int d2 = dx * dx + dy2;
-                            if (d2 < minD2)
-                            {
-                                minD2 = d2;
-                                if (minD2 == 1) break;
-                            }
-                        }
-                    }
-
-                    if (minD2 <= wallD2Max)
-                        raw[idx] = wallPArgb;
-                    else if (minD2 <= shadowCoreD2Max)
-                        raw[idx] = shadowCorePArgb;
-                    else if (minD2 <= shadowSoftD2Max)
-                        raw[idx] = shadowSoftPArgb;
-                }
-            }
+            int[] palette = { 0, floorPArgb, wallPArgb, shadowCorePArgb, shadowSoftPArgb };
+            for (int i = 0; i < pixelCount; i++) raw[i] = palette[mask[i]];
 
             Bitmap outBmp = new Bitmap(bmpW, bmpH, PixelFormat.Format32bppPArgb);
             BitmapData outData = outBmp.LockBits(
@@ -1414,8 +1602,22 @@ namespace SuperD3Hud
                 outBmp.UnlockBits(outData);
             }
 
+            if (cacheRatio > 1.0)
+            {
+                // Pay the supersampling cost once, not for every camera movement.
+                using (Bitmap full = outBmp)
+                {
+                    outBmp = new Bitmap((bmpW + 1) / 2, (bmpH + 1) / 2, PixelFormat.Format32bppPArgb);
+                    using (Graphics dest = Graphics.FromImage(outBmp))
+                    {
+                        dest.InterpolationMode = InterpolationMode.HighQualityBilinear;
+                        dest.PixelOffsetMode = PixelOffsetMode.Half;
+                        dest.DrawImage(full, 0, 0, outBmp.Width, outBmp.Height);
+                    }
+                }
+                cache.CacheRatio = 1.0;
+            }
             cache.Bitmap = outBmp;
-            return cache;
         }
 
         private static int Premultiply(int a, int r, int g, int b)
@@ -1563,6 +1765,7 @@ namespace SuperD3Hud
                 catch { }
                 _minimapBuffer = null;
             }
+            _miniFloor = null;
             _minimapBufferW = 0;
             _minimapBufferH = 0;
             _minimapPixels = null;
@@ -1590,9 +1793,10 @@ namespace SuperD3Hud
                     if (!monster.IsElite && !monster.IsBoss) continue;
 
                     PointF p = project(SmoothMonsterX(monster), SmoothMonsterY(monster));
+                    if (!g.IsVisible(p.X, p.Y)) continue;
                     Color color;
                     float r = radius;
-                    bool isBoss = monster.IsBoss || monster.Rarity == (int)Game.MonsterRarity.Boss;
+                    bool isBoss = monster.IsBoss;
                     if (isBoss)
                     {
                         color = Color.FromArgb(245, 238, 56, 56);
@@ -1646,9 +1850,9 @@ namespace SuperD3Hud
                     using (SolidBrush pip = new SolidBrush(pipColor))
                         g.FillEllipse(pip, p.X - pipR, p.Y - pipR, pipR * 2f, pipR * 2f);
 
-                    if (monster.AffixNames != null && monster.AffixNames.Count > 0)
+                    if (isBoss || (monster.AffixNames != null && monster.AffixNames.Count > 0))
                     {
-                        string affText = string.Join(" · ", monster.AffixNames.ToArray());
+                        string affText = isBoss ? monster.BossCaption : string.Join(" · ", monster.AffixNames);
                         DrawClampedLabel(
                             g, affText, affixFont,
                             p.X, p.Y - r - 2f, p.Y + r + 2f,
@@ -1667,6 +1871,7 @@ namespace SuperD3Hud
             foreach (Game.LootMarker item in _loot)
             {
                 PointF p = project(SmoothLootX(item), SmoothLootY(item));
+                if (!g.IsVisible(p.X, p.Y)) continue;
                 LootColors colors = LootColors.For(item);
 
                 float circle = radius * (2.0f + 0.55f * pulse);
@@ -1717,24 +1922,15 @@ namespace SuperD3Hud
             float yTop1 = preferTopY - boxH;
             float yBot1 = fallbackBottomY;
             float step = boxH + 2f;
-            float[] candidates = new float[]
-            {
-                yTop1,
-                yBot1,
-                yTop1 - step,
-                yBot1 + step,
-                yTop1 - step * 2f,
-                yBot1 + step * 2f
-            };
-
             float chosenY = yTop1;
             if (chosenY < bounds.Top + margin) chosenY = yBot1;
             if (chosenY + boxH > bounds.Bottom - margin) chosenY = bounds.Bottom - margin - boxH;
             if (chosenY < bounds.Top + margin) chosenY = bounds.Top + margin;
 
-            for (int c = 0; c < candidates.Length; c++)
+            bool placed = false;
+            for (int c = 0; c < 6; c++)
             {
-                float cy = candidates[c];
+                float cy = (c & 1) == 0 ? yTop1 - (c / 2) * step : yBot1 + (c / 2) * step;
                 if (cy < bounds.Top + margin || cy + boxH > bounds.Bottom - margin) continue;
                 RectangleF cand = new RectangleF(bx, cy, boxW, boxH);
                 bool overlaps = false;
@@ -1748,10 +1944,13 @@ namespace SuperD3Hud
                 if (!overlaps)
                 {
                     chosenY = cy;
+                    placed = true;
                     break;
                 }
             }
 
+            // A dense pack must not draw a low priority label over the boss.
+            if (!placed && occupied != null && occupied.Count > 0) return;
             if (occupied != null)
                 occupied.Add(new RectangleF(bx, chosenY, boxW, boxH));
 
@@ -1887,7 +2086,7 @@ namespace SuperD3Hud
             double offsetX = (width - extentX * fit) / 2.0 - minX * fit;
             double offsetY = (height - extentY * fit) / 2.0 - minY * fit;
 
-            SilhouetteCache cache = GetOrBuildSilhouette(_panelCache, fit, false, false);
+            SilhouetteCache cache = GetOrBuildSilhouette(fit, false, false);
             if (cache != null && cache.Bitmap != null)
             {
                 DrawSilhouette(g, cache, offsetX, offsetY);
@@ -1911,8 +2110,19 @@ namespace SuperD3Hud
             DrawInteractive(g, projectPanel, 5.0f, 1.05f);
         }
 
-        private sealed class SilhouetteCache
+        internal sealed class SilhouetteCache
         {
+            public Exception Error;
+
+            public SilhouetteCache(List<MapPolygon> polygons, double scale, int opacity, bool native, bool mini)
+            {
+                Polygons = polygons;
+                PolygonCount = polygons.Count;
+                Scale = scale;
+                Opacity = opacity;
+                UseNative = native;
+                IsMinimap = mini;
+            }
             public Bitmap Bitmap;
             public List<MapPolygon> Polygons;
             public int PolygonCount;
@@ -1929,13 +2139,18 @@ namespace SuperD3Hud
             {
                 return ReferenceEquals(Polygons, polygons)
                     && PolygonCount == polygons.Count
-                    && Math.Abs(Scale - scale) < 1e-6
+                    && MatchesView(scale, opacity, useNative, isMinimap);
+            }
+
+            public bool MatchesView(double scale, int opacity, bool useNative, bool isMinimap)
+            {
+                return Math.Abs(Scale - scale) < 1e-6
                     && Opacity == opacity
                     && UseNative == useNative
                     && IsMinimap == isMinimap;
             }
 
-            public void Release()
+            public void ReleaseBitmap()
             {
                 if (Bitmap != null)
                 {
@@ -1943,6 +2158,11 @@ namespace SuperD3Hud
                     catch { }
                     Bitmap = null;
                 }
+            }
+
+            public void Release()
+            {
+                ReleaseBitmap();
                 Polygons = null;
                 PolygonCount = 0;
             }
@@ -1959,8 +2179,6 @@ namespace SuperD3Hud
             if (screenDc == IntPtr.Zero) return false;
             try
             {
-                SetWindowPos(Handle, new IntPtr(-1), Left, Top, width, height,
-                    SWP_NOACTIVATE | SWP_SHOWWINDOW);
 
                 POINT dst = new POINT();
                 dst.X = Left;

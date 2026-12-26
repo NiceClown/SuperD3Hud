@@ -16,6 +16,7 @@ namespace SuperD3Hud
 
         private CheckBox _enabled;
         private CheckBox _showMinimap;
+        private CheckBox _bossDirection;
         private CheckBox _showPanel;
         private CheckBox _panelLocked;
         private NumericUpDown _scale;
@@ -25,7 +26,11 @@ namespace SuperD3Hud
         private NumericUpDown _panelSize;
 
         private CheckBox _showLargeMap;
-        private CheckBox _largeAuto;
+        private ComboBox _detection;
+        private Label _detectionHint;
+        private Label _signal;
+        private Label _boss;
+        private Button _probe;
         private CheckBox _largeFit;
         private NumericUpDown _largeScale;
         private NumericUpDown _largeOffsetX;
@@ -52,7 +57,7 @@ namespace SuperD3Hud
 
             _timer = new Timer();
             _timer.Interval = 1000;
-            _timer.Tick += delegate { RefreshLiveState(); };
+            _timer.Tick += delegate { if (Visible) RefreshStatus(); };
             _timer.Start();
         }
 
@@ -63,7 +68,7 @@ namespace SuperD3Hud
         private void Build()
         {
             Controls.Add(Ui.Header("Карта",
-                "Наложение карты рисуется собственным ридером памяти игры. Без сторонних оверлеев, без сети и без внедрения кода."));
+                "Настройте большую карту, миникарту и отдельную панель. Изменения применяются сразу."));
 
             Panel host;
             _body = Ui.PageBody(out host);
@@ -72,8 +77,8 @@ namespace SuperD3Hud
             host.SizeChanged += delegate { FitHints(); };
 
             Ui.CardRow(_body, BuildStatusCard());
-            Ui.CardRow(_body, BuildModeCard());
             Ui.CardRow(_body, BuildLargeMapCard());
+            Ui.CardRow(_body, BuildModeCard());
             Ui.CardRow(_body, BuildTuningCard());
             Ui.CardRow(_body, BuildNotesCard());
         }
@@ -90,26 +95,18 @@ namespace SuperD3Hud
         private TableLayoutPanel BuildStatusCard()
         {
             TableLayoutPanel stack;
-            TableLayoutPanel card = Ui.Card("Состояние", out stack);
+            TableLayoutPanel card = Ui.Card("Наложение", out stack);
+            _enabled = Ui.DarkCheck("Показывать карту поверх игры");
+            _enabled.Font = Ui.FontBold;
+            _enabled.CheckedChanged += delegate { Apply(); };
+            Ui.Row(stack, _enabled);
 
-            _stateGame = Ui.State("• Проверка игры...", Ui.MutedColor);
-            _stateBuild = Ui.State("• Проверка сборки...", Ui.MutedColor);
-            _stateReader = Ui.State("• Ридер не запущен", Ui.MutedColor);
-            Ui.Row(stack, _stateGame);
-            Ui.Row(stack, _stateBuild);
+            _stateReader = Ui.State("Ожидание игры", Ui.MutedColor);
+            _signal = Ui.State("", Ui.Accent);
+            _boss = Ui.State("", Ui.Text);
             Ui.Row(stack, _stateReader);
-
-            _gamePath = Ui.Hint("");
-            Ui.Row(stack, _gamePath);
-
-            Ui.Row(stack, Ui.Buttons(
-                Ui.Primary("Проверить игру", delegate { Probe(); }),
-                Ui.Secondary("Обновить состояние", delegate { RefreshStatus(); }),
-                Ui.Secondary("Плагины", delegate { _main.ShowPage("plugins"); })));
-
-            _details = Ui.Hint("");
-            Ui.Row(stack, _details);
-
+            Ui.Row(stack, _signal);
+            Ui.Row(stack, _boss);
             return card;
         }
 
@@ -117,29 +114,25 @@ namespace SuperD3Hud
         private TableLayoutPanel BuildModeCard()
         {
             TableLayoutPanel stack;
-            TableLayoutPanel card = Ui.Card("Где показывать карту", out stack);
-
-            _enabled = Ui.DarkCheck("Включить наложение карты");
-            _enabled.Font = Ui.FontBold;
-            _enabled.Margin = new Padding(0, 0, 0, 10);
-            _enabled.CheckedChanged += delegate { Apply(); };
-            Ui.Row(stack, _enabled);
-
-            _showMinimap = Ui.DarkCheck("Поверх миникарты игры (в правом верхнем углу)");
+            TableLayoutPanel card = Ui.Card("Во время игры", out stack);
+            _showMinimap = Ui.DarkCheck("Миникарта в правом верхнем углу");
             _showMinimap.CheckedChanged += delegate { Apply(); };
             Ui.Row(stack, _showMinimap);
+            _bossDirection = Ui.DarkCheck("Указывать направление на босса за краем миникарты");
+            _bossDirection.CheckedChanged += delegate { Apply(); };
+            Ui.Tip(_bossDirection, "Показывает ближайшего живого босса в загруженной части мира. Включите «Элита и боссы» в разделе HUD.");
+            Ui.Row(stack, _bossDirection);
 
-            _showPanel = Ui.DarkCheck("Отдельная панель с картой (можно двигать)");
+            _showPanel = Ui.DarkCheck("Отдельная панель с картой");
             _showPanel.CheckedChanged += delegate { Apply(); };
             Ui.Row(stack, _showPanel);
 
-            _panelLocked = Ui.DarkCheck("Панель не перехватывает клики мышью");
+            _panelLocked = Ui.DarkCheck("Закрепить панель и пропускать клики в игру");
             _panelLocked.CheckedChanged += delegate { Apply(); };
             Ui.Row(stack, _panelLocked);
 
             Ui.Row(stack, Ui.Hint(
-                "Можно включить оба варианта сразу. Наложение поверх миникарты не мешает управлению: " +
-                "клики проходят в игру."));
+                "Миникарта и панель могут работать одновременно. Снимите закрепление, чтобы передвинуть панель мышью."));
 
             return card;
         }
@@ -148,17 +141,25 @@ namespace SuperD3Hud
         private TableLayoutPanel BuildLargeMapCard()
         {
             TableLayoutPanel stack;
-            TableLayoutPanel card = Ui.Card("Большая карта (Tab)", out stack);
+            TableLayoutPanel card = Ui.Card("Большая карта", out stack);
 
-            _showLargeMap = Ui.DarkCheck("Показывать карту на большой карте");
+            _showLargeMap = Ui.DarkCheck("Показывать геометрию этажа на карте игры");
             _showLargeMap.CheckedChanged += delegate { Apply(); };
             Ui.Row(stack, _showLargeMap);
 
-            _largeAuto = Ui.DarkCheck("Открывать вместе с картой игры по Tab (иначе по F9)");
-            _largeAuto.CheckedChanged += delegate { Apply(); };
-            Ui.Row(stack, _largeAuto);
-
-            _largeFit = Ui.DarkCheck("Вписывать всю карту в экран (выключено = следовать за игроком)");
+            _detection = Ui.Combo();
+            _detection.Width = 350;
+            _detection.Items.AddRange(new string[] {
+                "Автоматически по интерфейсу игры",
+                "Клавиша карты · переключение",
+                "Клавиша карты · удержание",
+                "Вручную по F9"
+            });
+            _detection.SelectedIndexChanged += delegate { Apply(); };
+            Ui.Row(stack, _detection);
+            _detectionHint = Ui.Hint("");
+            Ui.Row(stack, _detectionHint);
+            _largeFit = Ui.DarkCheck("Вписать весь этаж в окно");
             _largeFit.CheckedChanged += delegate { Apply(); };
             Ui.Row(stack, _largeFit);
 
@@ -189,13 +190,11 @@ namespace SuperD3Hud
             Ui.Row(stack, grid);
 
             Ui.Row(stack, Ui.Buttons(
-                Ui.Secondary("Сбросить большую карту", delegate { ResetLargeMap(); })));
+                Ui.Secondary("Сбросить масштаб и сдвиг", delegate { ResetLargeMap(); }),
+                Ui.Secondary("Клавиши и метки", delegate { _main.ShowPage("overlay"); })));
 
             Ui.Row(stack, Ui.Hint(
-                "Наложение центрируется на герое и масштабируется от высоты окна, поэтому совмещение " +
-                "не зависит от разрешения экрана. Если в игре выбран другой уровень приближения карты, " +
-                "подстройте масштаб и смещение: точка игрока должна стоять на стрелке. " +
-                "Смещения задаются для окна высотой 1200 точек."));
+                "При слежении за героем подстройте масштаб и сдвиг, чтобы метка совпала со стрелкой игры."));
 
             return card;
         }
@@ -204,7 +203,7 @@ namespace SuperD3Hud
         private TableLayoutPanel BuildTuningCard()
         {
             TableLayoutPanel stack;
-            TableLayoutPanel card = Ui.Card("Настройка вида", out stack);
+            TableLayoutPanel card = Ui.Card("Масштаб и вид миникарты", out stack);
 
             TableLayoutPanel grid = new TableLayoutPanel();
             grid.ColumnCount = 4;
@@ -222,7 +221,7 @@ namespace SuperD3Hud
             _scale = MakeNumeric(0.2m, 4.0m, 0.05m, 1.00m, 110);
             grid.Controls.Add(_scale, 1, 0);
 
-            grid.Controls.Add(Ui.Field("Прозрачность, %"), 2, 0);
+            grid.Controls.Add(Ui.Field("Плотность, 0–255"), 2, 0);
             _opacity = MakeNumeric(0, 255, 1, 45, 110);
             grid.Controls.Add(_opacity, 3, 0);
 
@@ -254,19 +253,21 @@ namespace SuperD3Hud
         private TableLayoutPanel BuildNotesCard()
         {
             TableLayoutPanel stack;
-            TableLayoutPanel card = Ui.Card("Как это работает", out stack);
-
+            TableLayoutPanel card = Ui.Card("Диагностика", out stack);
+            _stateGame = Ui.State("", Ui.MutedColor);
+            _stateBuild = Ui.State("", Ui.MutedColor);
+            _gamePath = Ui.Hint("");
+            Ui.Row(stack, _stateGame);
+            Ui.Row(stack, _stateBuild);
+            Ui.Row(stack, _gamePath);
+            _probe = Ui.Primary("Проверить геометрию", delegate { Probe(); });
+            Ui.Row(stack, Ui.Buttons(_probe,
+                Ui.Secondary("Плагины", delegate { _main.ShowPage("plugins"); })));
+            _details = Ui.Hint("");
+            Ui.Row(stack, _details);
+            _details.Visible = false;
             Ui.Row(stack, Ui.Hint(
-                "Ридер открывает процесс Diablo III только на чтение: сцены и навигационные ячейки. " +
-                "Память игры не изменяется, код не внедряется, потоки не останавливаются."));
-
-            Ui.Row(stack, Ui.Hint(
-                "Смещения проверены для сборки " + MapReader.SupportedVersion + ". На другой сборке ридер " +
-                "выключается, а не читает память наугад."));
-
-            Ui.Row(stack, Ui.Hint(
-                "Показывается геометрия уже загруженных сцен и контур посещённых зон. " +
-                "Полное открытие неисследованных этажей не гарантируется."));
+                "Доступны загруженные сцены и контуры посещённых зон. Проверка читает данные игры без их изменения."));
 
             return card;
         }
@@ -303,6 +304,7 @@ namespace SuperD3Hud
             {
                 _enabled.Checked = s.Enabled;
                 _showMinimap.Checked = s.ShowMinimap;
+                _bossDirection.Checked = s.ShowBossDirection;
                 _showPanel.Checked = s.ShowPanel;
                 _panelLocked.Checked = s.PanelLocked;
                 _scale.Value = Clamp(_scale, (decimal)s.Scale);
@@ -311,7 +313,7 @@ namespace SuperD3Hud
                 _opacity.Value = Clamp(_opacity, (decimal)s.Opacity);
                 _panelSize.Value = Clamp(_panelSize, (decimal)s.PanelSize);
                 _showLargeMap.Checked = s.ShowLargeMap;
-                _largeAuto.Checked = s.LargeAuto;
+                _detection.SelectedIndex = (int)s.DetectionMode;
                 _largeFit.Checked = s.LargeFit;
                 _largeScale.Value = Clamp(_largeScale, (decimal)s.LargeScale);
                 _largeOffsetX.Value = Clamp(_largeOffsetX, (decimal)s.LargeOffsetX);
@@ -339,6 +341,7 @@ namespace SuperD3Hud
             MapSettings s = _main.MapSettings;
             s.Enabled = _enabled.Checked;
             s.ShowMinimap = _showMinimap.Checked;
+            s.ShowBossDirection = _bossDirection.Checked;
             s.ShowPanel = _showPanel.Checked;
             s.PanelLocked = _panelLocked.Checked;
             s.Scale = (double)_scale.Value;
@@ -349,7 +352,7 @@ namespace SuperD3Hud
             s.Configured = true;
 
             s.ShowLargeMap = _showLargeMap.Checked;
-            s.LargeAuto = _largeAuto.Checked;
+            s.DetectionMode = (MapDetectionMode)Math.Max(0, _detection.SelectedIndex);
             s.LargeFit = _largeFit.Checked;
             s.LargeFollow = !_largeFit.Checked;
             s.LargeScale = (double)_largeScale.Value;
@@ -361,7 +364,9 @@ namespace SuperD3Hud
             if (s.Enabled && !s.ShowMinimap && !s.ShowPanel && !s.ShowLargeMap)
             {
                 s.ShowMinimap = true;
-                _showMinimap.Checked = true;
+                _loading = true;
+                try { _showMinimap.Checked = true; }
+                finally { _loading = false; }
             }
 
             AppPaths.Settings.Save();
@@ -386,7 +391,8 @@ namespace SuperD3Hud
             _main.SetStatus("Настройки большой карты сброшены.");
         }
 
-        private void ResetTuning()        {
+        private void ResetTuning()
+        {
             _loading = true;
             try
             {
@@ -409,30 +415,36 @@ namespace SuperD3Hud
         // ------------------------------------------------------------------
 
         /// <summary>Runs a single capture and reports what the reader found.</summary>
-        private void Probe()
+        private async void Probe()
         {
-            SetDetails("Чтение памяти...", Ui.MutedColor);
-            Application.DoEvents();
-
+            if (!_probe.Enabled) return;
+            _probe.Enabled = false;
+            SetDetails("Проверяем геометрию…", Ui.MutedColor);
             try
             {
-                MapSnapshot snapshot = MapReader.Capture();
-                List<MapPolygon> polygons = MapGeometry.Build(snapshot);
-                int walkable = 0;
-                foreach (MapPolygon p in polygons) if (!p.CachedFootprint) walkable++;
-
-                SetDetails(string.Format(
-                    "Готово: сцен {0}, ресурсов {1}, ячеек геометрии {2}, кэш сцен {3}.",
-                    snapshot.Scenes.Count, snapshot.Assets.Count, walkable, snapshot.CachedScenes.Count),
-                    Ui.Ok);
-                _main.Log("Карта: снимок снят, сцен " + snapshot.Scenes.Count + ", геометрия " + walkable + ".");
+                string report = await System.Threading.Tasks.Task.Run(delegate
+                {
+                    MapSnapshot snapshot = MapReader.Capture();
+                    List<MapPolygon> polygons = MapGeometry.Build(snapshot);
+                    int cells = 0;
+                    foreach (MapPolygon p in polygons) if (!p.CachedFootprint) cells++;
+                    return string.Format("Сцен {0}   ·   Ячеек {1}   ·   В кэше {2}",
+                        snapshot.Scenes.Count, cells, snapshot.CachedScenes.Count);
+                });
+                if (IsDisposed || Disposing) return;
+                SetDetails(report, Ui.Ok);
+                _main.Log("Карта · " + report);
             }
             catch (Exception ex)
             {
-                SetDetails("Не удалось прочитать карту: " + ex.Message, Ui.DangerColor);
-                _main.Log("Карта: " + ex.Message);
+                if (IsDisposed || Disposing) return;
+                SetDetails("Не удалось прочитать карту. " + ex.Message, Ui.DangerColor);
+                _main.Log("Карта · " + ex.Message);
             }
-            RefreshStatus();
+            finally
+            {
+                if (!IsDisposed && !Disposing) _probe.Enabled = true;
+            }
         }
 
         /// <summary>Sets the single details line, keeping the card compact.</summary>
@@ -444,66 +456,58 @@ namespace SuperD3Hud
             _details.Visible = !string.IsNullOrEmpty(_details.Text);
         }
 
-        /// <summary>Updates the build and game labels.</summary>
         public void RefreshStatus()
         {
-            if (_main.MapService == null) return;
-
-            bool running = InputSender.IsGameRunning();
-            Ui.SetState(_stateGame,
-                running ? "• Diablo III запущена" : "• Diablo III не запущена",
-                running ? Ui.Ok : Ui.MutedColor);
-
-            string exe = _main.MapService.GameExecutable;
-            _gamePath.Text = string.IsNullOrEmpty(exe)
-                ? "Игра не найдена. Укажите путь на вкладке «Обзор»."
-                : "Клиент: " + exe;
-            _gamePath.ForeColor = string.IsNullOrEmpty(exe) ? Ui.Accent : Ui.MutedColor;
-
-            bool supported = _main.MapService.BuildSupported;
-            if (string.IsNullOrEmpty(exe))
-            {
-                Ui.SetState(_stateBuild, "• Сборка игры неизвестна", Ui.MutedColor);
-                SetDetails("", Ui.MutedColor);
-            }
-            else if (supported)
-            {
-                Ui.SetState(_stateBuild,
-                    "• Сборка поддерживается (" + MapReader.SupportedVersion + ")",
-                    Ui.Ok);
-                SetDetails("", Ui.MutedColor);
-            }
-            else
-            {
-                Ui.SetState(_stateBuild,
-                    "• Эта сборка не поддерживается ридером",
-                    Ui.DangerColor);
-                SetDetails(
-                    "Ридер проверен на сборке " + MapReader.SupportedVersion +
-                    " по SHA-256. На других версиях он отключается, чтобы не читать память наугад.",
-                    Ui.Accent);
-            }
-
-            RefreshLiveState();
-        }
-
-        /// <summary>Updates the reader status line without touching the controls.</summary>
-        private void RefreshLiveState()
-        {
-            if (_main.MapService == null || _stateReader == null) return;
-
             MapSettings settings = _main.MapSettings;
-            string status = _main.MapService.Status;
-            bool error = !string.IsNullOrEmpty(_main.MapService.LastError);
+            _panelLocked.Enabled = _panelSize.Enabled = settings.ShowPanel;
+            _bossDirection.Enabled = settings.ShowMinimap && _main.HudSettings.ShowMonsterMarkers;
+            _largeScale.Enabled = _largeOffsetX.Enabled = _largeOffsetY.Enabled = !settings.LargeFit;
+            string key = HudOverlayPage.KeyName(_main.HudSettings.LargeMapKey);
+            switch (settings.DetectionMode)
+            {
+                case MapDetectionMode.Toggle:
+                    _detectionHint.Text = key + " переключает наложение. Если оно рассинхронизировалось, нажмите F9.";
+                    break;
+                case MapDetectionMode.Hold:
+                    _detectionHint.Text = "Держите " + key + " для показа карты. При отпускании наложение исчезнет.";
+                    break;
+                case MapDetectionMode.Manual:
+                    _detectionHint.Text = "F9 показывает и скрывает наложение. При выходе из игры или смене мира оно скроется.";
+                    break;
+                default:
+                    _detectionHint.Text = "Проверяется панель масштаба вверху активного окна игры. Изображения не сохраняются. F9 — ручное переключение.";
+                    break;
+            }
 
-            if (!settings.Enabled)
-                Ui.SetState(_stateReader, "• Наложение выключено", Ui.MutedColor);
-            else if (error)
-                Ui.SetState(_stateReader, "• " + status, Ui.DangerColor);
-            else if (_main.MapService.BuildSupported && InputSender.IsGameRunning())
-                Ui.SetState(_stateReader, "• " + status, Ui.Ok);
-            else
-                Ui.SetState(_stateReader, "• " + status, Ui.MutedColor);
+            MapService map = _main.MapService;
+            if (map == null) return;
+            Game.GameService game = _main.GameService;
+            bool connected = game != null && game.IsAttached;
+            bool running = connected || InputSender.IsGameRunning();
+            Ui.SetState(_stateGame, running ? "Diablo III запущена" : "Diablo III не запущена",
+                running ? Ui.Ok : Ui.MutedColor);
+            bool ready = map.BuildChecked && map.BuildSupported;
+            string exe = map.BuildChecked ? map.GameExecutable : "";
+            _gamePath.Text = !string.IsNullOrEmpty(exe) ? exe :
+                (map.BuildChecked ? "Укажите путь к игре на странице «Обзор»." : "Ожидание проверки клиента");
+            Ui.SetState(_stateBuild, !map.BuildChecked ? "Версия клиента ещё не проверена" :
+                string.IsNullOrEmpty(exe) ? "Клиент не найден" :
+                ready ? "Поддерживаемая сборка " + MapReader.SupportedVersion :
+                "Эта версия не поддерживается. Нужна сборка " + MapReader.SupportedVersion,
+                ready ? Ui.Ok : map.BuildChecked && !string.IsNullOrEmpty(exe) ? Ui.DangerColor : Ui.MutedColor);
+
+            bool error = !string.IsNullOrEmpty(map.LastError);
+            string summary = !settings.Enabled ? "Наложение выключено" :
+                !running ? "Ожидание запуска Diablo III" : map.Status;
+            if (settings.Enabled && connected && !error && _main.FramesPerSecond > 0)
+                summary += string.Format("    ·    HUD  {0:F0} кадр/с    ·    {1:F1} мс", _main.FramesPerSecond, _main.AverageFrameMs);
+            Ui.SetState(_stateReader, summary, !settings.Enabled ? Ui.MutedColor : error && running ? Ui.DangerColor :
+                connected && ready ? Ui.Ok : Ui.MutedColor);
+            Ui.SetState(_signal, "Последняя проверка   ·   " + (connected ? _main.MapSignal : "Нет активного мира"),
+                connected ? Ui.Accent : Ui.MutedColor);
+            Game.MonsterMarker boss = connected ? game.Actors.NearestBoss : null;
+            _boss.Visible = boss != null;
+            if (boss != null) Ui.SetState(_boss, "Ближайший босс   ·   " + boss.BossCaption, Ui.AccentHover);
         }
 
         protected override void Dispose(bool disposing)

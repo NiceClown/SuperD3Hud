@@ -462,6 +462,7 @@ namespace SuperD3Hud
             MapSettings m = s.Map;
             m.Enabled = ini.GetBool("map", "Enabled", m.Enabled);
             m.ShowMinimap = ini.GetBool("map", "ShowMinimap", m.ShowMinimap);
+            m.ShowBossDirection = ini.GetBool("map", "ShowBossDirection", m.ShowBossDirection);
             m.ShowPanel = ini.GetBool("map", "ShowPanel", m.ShowPanel);
             m.Scale = ReadDouble(ini, "map", "Scale", m.Scale);
             m.OffsetX = ReadDouble(ini, "map", "OffsetX", m.OffsetX);
@@ -492,7 +493,7 @@ namespace SuperD3Hud
                 m.Enabled = true;
                 m.ShowMinimap = true;
                 m.ShowLargeMap = true;
-                m.LargeAuto = true;
+                // Respect explicit legacy manual mode even without Configured.
                 // The big map follows the hero, like the map of the game does.
                 // The mode that fits the whole area into the screen was the
                 // old default, but it is a still picture: the hero does not
@@ -500,6 +501,18 @@ namespace SuperD3Hud
                 m.LargeFit = false;
                 m.LargeFollow = true;
             }
+            m.Scale = Math.Max(0.2, Math.Min(4, m.Scale));
+            m.LargeScale = Math.Max(0.2, Math.Min(2, m.LargeScale));
+            m.Opacity = Math.Max(0, Math.Min(255, m.Opacity));
+            m.PanelSize = Math.Max(120, Math.Min(900, m.PanelSize));
+            m.OffsetX = Math.Max(-200, Math.Min(200, m.OffsetX));
+            m.OffsetY = Math.Max(-200, Math.Min(200, m.OffsetY));
+            m.LargeOffsetX = Math.Max(-200, Math.Min(200, m.LargeOffsetX));
+            m.LargeOffsetY = Math.Max(-200, Math.Min(200, m.LargeOffsetY));
+            MapDetectionMode mode;
+            if (Enum.TryParse(ini.Get("map", "DetectionMode", ""), true, out mode) &&
+                Enum.IsDefined(typeof(MapDetectionMode), mode))
+                m.DetectionMode = mode;
             return s;
         }
 
@@ -509,7 +522,8 @@ namespace SuperD3Hud
             double value;
             if (!string.IsNullOrEmpty(raw) &&
                 double.TryParse(raw, System.Globalization.NumberStyles.Float,
-                                System.Globalization.CultureInfo.InvariantCulture, out value))
+                                System.Globalization.CultureInfo.InvariantCulture, out value) &&
+                value >= int.MinValue && value <= int.MaxValue)
                 return value;
             return fallback;
         }
@@ -532,6 +546,7 @@ namespace SuperD3Hud
             MapSettings m = Map ?? new MapSettings();
             ini.SetBool("map", "Enabled", m.Enabled);
             ini.SetBool("map", "ShowMinimap", m.ShowMinimap);
+            ini.SetBool("map", "ShowBossDirection", m.ShowBossDirection);
             ini.SetBool("map", "ShowPanel", m.ShowPanel);
             ini.Set("map", "Scale", m.Scale.ToString(System.Globalization.CultureInfo.InvariantCulture));
             ini.Set("map", "OffsetX", m.OffsetX.ToString(System.Globalization.CultureInfo.InvariantCulture));
@@ -546,6 +561,7 @@ namespace SuperD3Hud
             ini.Set("map", "LargeOffsetX", m.LargeOffsetX.ToString(System.Globalization.CultureInfo.InvariantCulture));
             ini.Set("map", "LargeOffsetY", m.LargeOffsetY.ToString(System.Globalization.CultureInfo.InvariantCulture));
             ini.SetBool("map", "LargeAuto", m.LargeAuto);
+            ini.Set("map", "DetectionMode", m.DetectionMode.ToString());
             ini.SetBool("map", "LargeFit", m.LargeFit);
             ini.SetBool("map", "LargeFollow", m.LargeFollow);
             ini.SetBool("map", "Configured", m.Configured);

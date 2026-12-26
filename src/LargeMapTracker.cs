@@ -7,19 +7,8 @@ using System.Threading;
 namespace SuperD3Hud
 {
     /// <summary>
-    /// Tracks whether the full-screen map of the game is open.
-    ///
-    /// In Diablo III the large map is bound to <b>Tab</b> and the waypoint /
-    /// quest map ("карта врат странствий") to <b>M</b>. Those are two different
-    /// screens: the overlay belongs on the first one only, so pressing the
-    /// waypoint key hides it.
-    ///
-    /// The game does not publish which screen is open, so the state is mirrored
-    /// from the keys. Both game settings are supported:
-    ///
-    /// * "toggle map" — a short tap opens or closes the map, so a short tap
-    ///   flips the remembered state;
-    /// * "hold to show map" — the map is visible only while the key is held.
+    /// Tracks the native map banner, with explicit keyboard-only modes
+    /// when screen capture is not available or not desired.
     ///
     /// Key presses are taken from a low-level keyboard hook. Polling the key
     /// state from the UI timer alone missed short taps whenever one frame of the
@@ -131,7 +120,7 @@ namespace SuperD3Hud
         {
             public int Vk;
             public bool Down;
-            public DateTime At;
+            public long At;
         }
 
         private int _mapKey;
@@ -142,8 +131,11 @@ namespace SuperD3Hud
         private bool _wasEscapeDown;
         private bool _wasToggleDown;
         private bool _wasWaypointDown;
-        private DateTime _downAt;
-        private bool _toggled;
+        private readonly MapVisibility _state = new MapVisibility();
+        private readonly MapBannerProbe _probe = new MapBannerProbe();
+        private int _worldId;
+        private System.Drawing.Rectangle _client;
+        public string LastSignal { get; private set; }
 
         // Low-level hook state. The callback (on the hook thread) only queues
         // events under _queueSync; Poll applies them on the UI thread.
@@ -153,7 +145,6 @@ namespace SuperD3Hud
         private readonly bool[] _hookDown = new bool[256];
         /// <summary>Stopwatch time (ms) of the last hook callback; guarded by _queueSync.</summary>
         private long _lastHookEventMs;
-        private bool _mapHeld;
 
         /// <summary>
         /// One hook thread and what it owns. Each thread gets its own instance,
@@ -186,6 +177,7 @@ namespace SuperD3Hud
         private bool _inFallback;
         /// <summary>True after Reset until the next foreground Poll.</summary>
         private bool _resetSinceForeground;
+        private volatile bool _trackKeys;
 
         // Liveness probe (UI thread only). Poll watches the tracked keys with
         // GetAsyncKeyState; a press it sees must also have produced a hook
@@ -197,13 +189,6 @@ namespace SuperD3Hud
         private long _pendingSinceMs = -1;
         /// <summary>Poll time at which the unconfirmed press was first seen.</summary>
         private long _pendingSeenMs;
-
-        /// <summary>True when the user forced the overlay with the manual key.</summary>
-        private bool _manual;
-        private DateTime _manualAt;
-
-        private static readonly TimeSpan TapLimit = TimeSpan.FromMilliseconds(350);
-        private static readonly TimeSpan ManualHold = TimeSpan.FromMinutes(30);
 
         /// <summary>
         /// How long a press seen by polling may stay without a hook callback
@@ -242,6 +227,8 @@ namespace SuperD3Hud
         /// <summary>Updates the keys from settings.</summary>
         public void Configure(int mapKey, int toggleKey, int waypointKey)
         {
+            if (mapKey == _mapKey && toggleKey == _toggleKey && waypointKey == _waypointKey) return;
+            Reset();
             if (mapKey > 0) _mapKey = mapKey;
             if (toggleKey > 0) _toggleKey = toggleKey;
             if (waypointKey > 0) _waypointKey = waypointKey;
@@ -251,10 +238,10 @@ namespace SuperD3Hud
         public int MapKey { get { return _mapKey; } }
 
         /// <summary>True while the map should be shown.</summary>
-        public bool Visible { get; private set; }
+        public bool Visible { get { return _state.Visible; } }
 
         /// <summary>True when the state came from the manual override.</summary>
-        public bool Manual { get { return _manual; } }
+        public bool Manual { get { return _state.Override; } }
 
         /// <summary>
         /// True when key presses come from the low-level hook. False while the
@@ -286,6 +273,8 @@ namespace SuperD3Hud
         public void Dispose()
         {
             _disposed = true;
+            _trackKeys = false;
+            _probe.Reset();
             StopHookThread(1000);
         }
 
@@ -436,7 +425,7 @@ namespace SuperD3Hud
                 // Seed the hook's key mirror with what is held right now. A key
                 // held across the re-install would otherwise look newly pressed
                 // on its first auto-repeat and flip the map a second time.
-                bool[] live = ReadAllKeys();
+                bool[] live = _trackKeys ? ReadTrackedKeys() : new bool[256];
                 lock (_queueSync)
                 {
                     Array.Copy(live, _hookDown, _hookDown.Length);
@@ -463,7 +452,7 @@ namespace SuperD3Hud
         {
             try
             {
-                if (nCode >= 0)
+                if (nCode >= 0 && _trackKeys)
                 {
                     int msg = wParam.ToInt32();
                     bool down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
@@ -472,18 +461,23 @@ namespace SuperD3Hud
                     {
                         KBDLLHOOKSTRUCT data = (KBDLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(KBDLLHOOKSTRUCT));
                         int vk = data.vkCode & 0xFF;
+                        if (vk != _mapKey && vk != _toggleKey && vk != _waypointKey &&
+                            Array.IndexOf(CloseKeys, vk) < 0)
+                            return CallNextHookEx(IntPtr.Zero, nCode, wParam, lParam);
                         long now = NowMs();
                         lock (_queueSync)
                         {
-                            // Any event, auto-repeat included, proves the hook is alive.
+                            // A tracked event, auto-repeat included, proves the hook is alive.
                             _lastHookEventMs = now;
                             // Auto-repeat sends more key-down messages; only the
                             // transitions matter.
                             if (_hookDown[vk] != down)
                             {
                                 _hookDown[vk] = down;
-                                if (_queue.Count < 256)
-                                    _queue.Enqueue(new KeyEvent { Vk = vk, Down = down, At = DateTime.UtcNow });
+                                if (_queue.Count < 128 && (vk == _mapKey || vk == _toggleKey ||
+                                    vk == _waypointKey || (down && Array.IndexOf(CloseKeys, vk) >= 0)) &&
+                                    (!down || (data.flags & 0x20) == 0))
+                                    _queue.Enqueue(new KeyEvent { Vk = vk, Down = down, At = now });
                             }
                         }
                     }
@@ -495,30 +489,31 @@ namespace SuperD3Hud
             return CallNextHookEx(IntPtr.Zero, nCode, wParam, lParam);
         }
 
-        public void Close()
+        public void Poll(bool gameForeground, MapDetectionMode mode, int worldId, System.Drawing.Rectangle client)
         {
-            _toggled = false;
-            _manual = false;
-            Visible = false;
-        }
-
-        /// <summary>
-        /// Updates the state. Must be called from the UI thread; the caller
-        /// passes whether the game window has focus.
-        /// </summary>
-        /// <param name="gameForeground">True when the game window has focus.</param>
-        /// <param name="followMapKey">
-        /// When false the in-game map key is ignored and only the manual
-        /// override is used, which is useful when the key was rebound.
-        /// </param>
-        public void Poll(bool gameForeground, bool followMapKey)
-        {
-            if (!gameForeground)
+            if (_disposed || !gameForeground || worldId == 0 || worldId == -1 || client.IsEmpty)
             {
-                // The map closes when the game loses focus, and the overlay
-                // must never float over another application.
                 Reset();
                 return;
+            }
+            if (_worldId != worldId || _state.Mode != mode || _client != client)
+            {
+                Reset();
+                _worldId = worldId;
+                _client = client;
+                _state.Reset(mode);
+                bool[] live = ReadTrackedKeys();
+                _wasDown = live[_mapKey & 255];
+                _wasToggleDown = live[_toggleKey & 255];
+                _wasWaypointDown = live[_waypointKey & 255];
+                lock (_queueSync)
+                {
+                    Array.Copy(live, _hookDown, live.Length);
+                    _queue.Clear();
+                    _trackKeys = true;
+                }
+                if (mode == MapDetectionMode.Hold && _wasDown && !IsDown(0x12))
+                    _state.MapKey(true, NowMs());
             }
 
             _resetSinceForeground = false;
@@ -539,27 +534,29 @@ namespace SuperD3Hud
 
             if (hookUsable)
             {
-                if (_inFallback)
-                {
-                    // Back on the hook after polling: carry over whether the
-                    // map key is held, as PollFromKeyState last saw it.
-                    _mapHeld = followMapKey && _wasDown;
-                    _inFallback = false;
-                }
-                PollFromHook(followMapKey);
+                _inFallback = false;
+                PollFromHook();
             }
             else
             {
                 if (!_inFallback) SwitchToFallback();
-                PollFromKeyState(followMapKey);
+                PollFromKeyState(now);
                 RestartDeadHookThread(now);
             }
 
             _lastPollMs = now;
 
-            // The manual override is only trusted for a while after the key was
-            // pressed, so a forgotten override cannot keep a stale overlay up.
-            if (_manual && DateTime.UtcNow - _manualAt > ManualHold) _manual = false;
+            if (mode == MapDetectionMode.Visual && !Manual)
+                _probe.Poll(client, _state, now);
+            _state.Expire(now);
+            if (Manual || mode == MapDetectionMode.Manual)
+                LastSignal = Visible ? "F9 · карта открыта" : "F9 · карта скрыта";
+            else if (mode != MapDetectionMode.Visual)
+                LastSignal = Visible ? "Клавиша · карта открыта" : "Клавиша · карта закрыта";
+            else if (_state.LastReading == BannerReading.Unknown)
+                LastSignal = "Нет изображения · доступны режимы по клавише";
+            else
+                LastSignal = Visible ? "Панель масштаба найдена" : "Игровой экран · карта скрыта";
         }
 
         /// <summary>
@@ -646,7 +643,6 @@ namespace SuperD3Hud
                 Array.Clear(_hookDown, 0, _hookDown.Length);
                 _queue.Clear();
             }
-            _mapHeld = false;
             _pendingSinceMs = -1;
             _inFallback = true;
         }
@@ -711,143 +707,78 @@ namespace SuperD3Hud
             return false;
         }
 
-        private void PollFromHook(bool followMapKey)
+        private void HandleKey(int key, bool down, long now)
         {
-            List<KeyEvent> events = new List<KeyEvent>();
-            lock (_queueSync)
+            if (key == _toggleKey)
             {
-                while (_queue.Count > 0) events.Add(_queue.Dequeue());
+                if (down) _state.ManualKey(now);
             }
-
-            foreach (KeyEvent e in events)
+            else if (key == _mapKey)
             {
-                if (e.Vk == _mapKey && followMapKey)
-                {
-                    if (e.Down)
-                    {
-                        _downAt = e.At;
-                        _toggled = !_toggled;
-                        _mapHeld = true;
-                    }
-                    else
-                    {
-                        // Held to view: the map closes on release.
-                        if (e.At - _downAt >= TapLimit) _toggled = false;
-                        _mapHeld = false;
-                    }
-                }
-                else if (e.Vk == _waypointKey && e.Down)
-                {
-                    _toggled = false;
-                    _manual = false;
-                }
-                else if (e.Vk == _toggleKey && e.Down)
-                {
-                    _manual = !_manual;
-                    _manualAt = e.At;
-                }
-                else if (e.Down && followMapKey && Array.IndexOf(CloseKeys, e.Vk) >= 0)
-                {
-                    _toggled = false;
-                    _manual = false;
-                }
+                _state.MapKey(down, now);
+                _probe.RequestNow();
             }
-
-            if (!followMapKey) _mapHeld = false;
-            bool waypointDown;
-            lock (_queueSync) waypointDown = _hookDown[_waypointKey & 0xFF];
-            Visible = (_manual || _toggled || _mapHeld) && !waypointDown;
+            else if (down)
+            {
+                _state.Dismiss(now);
+                _probe.RequestNow();
+            }
         }
 
-        private void PollFromKeyState(bool followMapKey)
+        private void PollFromHook()
         {
-            DateTime now = DateTime.UtcNow;
-            bool down = followMapKey && IsDown(_mapKey);
-            bool closeKey = false;
-            if (followMapKey)
+            while (true)
             {
-                foreach (int vk in CloseKeys)
+                KeyEvent e;
+                lock (_queueSync)
                 {
-                    if (IsDown(vk)) { closeKey = true; break; }
+                    if (_queue.Count == 0) break;
+                    e = _queue.Dequeue();
                 }
+                // Reset clears the queue on focus and world transitions. An event
+                // enqueued while the preceding Poll was finishing is still valid.
+                HandleKey(e.Vk, e.Down, e.At);
             }
-            bool waypoint = IsDown(_waypointKey);
-            bool toggle = IsDown(_toggleKey);
+        }
 
-            if (down && !_wasDown)
-            {
-                _downAt = now;
-                _toggled = !_toggled;
-            }
-            if (!down && _wasDown)
-            {
-                TimeSpan held = now - _downAt;
-                // If held down to view, close on release
-                if (held >= TapLimit) _toggled = false;
-            }
+        private void PollFromKeyState(long now)
+        {
+            bool down = IsDown(_mapKey) && !IsDown(0x12);
+            bool toggle = IsDown(_toggleKey), waypoint = IsDown(_waypointKey);
+            bool close = false;
+            foreach (int vk in CloseKeys)
+                if (vk != _mapKey && vk != _waypointKey && IsDown(vk)) { close = true; break; }
+            if (down != _wasDown) HandleKey(_mapKey, down, now);
+            if (toggle && !_wasToggleDown) HandleKey(_toggleKey, true, now);
+            if ((waypoint && !_wasWaypointDown) || (close && !_wasEscapeDown)) _state.Dismiss(now);
             _wasDown = down;
-
-            // UI / game keys close the map
-            if (closeKey && !_wasEscapeDown)
-            {
-                _toggled = false;
-                _manual = false;
-            }
-            _wasEscapeDown = closeKey;
-
-            if (waypoint && !_wasWaypointDown)
-            {
-                _toggled = false;
-                _manual = false;
-            }
-            _wasWaypointDown = waypoint;
-
-            if (toggle && !_wasToggleDown)
-            {
-                _manual = !_manual;
-                _manualAt = now;
-            }
             _wasToggleDown = toggle;
-
-            Visible = (_manual || _toggled || down) && !waypoint;
+            _wasWaypointDown = waypoint;
+            _wasEscapeDown = close;
         }
 
-        /// <summary>Forgets the mirrored state, e.g. when the game closes.</summary>
         public void Reset()
         {
-            _toggled = false;
-            _manual = false;
-            _wasDown = false;
-            _wasEscapeDown = false;
-            _wasToggleDown = false;
-            _wasWaypointDown = false;
-            _mapHeld = false;
-            // The live key state is read before taking the lock, so the hook
-            // callback never waits for 255 GetAsyncKeyState calls.
-            bool[] live = null;
-            if (!_resetSinceForeground) live = ReadAllKeys();
-            lock (_queueSync)
-            {
-                _queue.Clear();
-                // The hook's key mirror can be stale: a key-up is lost when the
-                // hook was dropped or re-installed, and low-level hooks never
-                // see keys released on the secure desktop (Ctrl+Alt+Del, UAC).
-                // A stuck "waypoint key down" would hide the overlay for good,
-                // so the mirror is re-read from the live key state. Reset runs
-                // on every tick while the game is in the background, hence only
-                // once per stay there.
-                if (live != null) Array.Copy(live, _hookDown, _hookDown.Length);
-            }
+            _state.Reset(_state.Mode);
+            if (!_resetSinceForeground) _probe.Reset();
+            _worldId = 0;
+            _wasDown = _wasEscapeDown = _wasToggleDown = _wasWaypointDown = false;
+            // Ignore keys while the game is inactive. Re-seed only the
+            // relevant bindings on the first valid foreground frame.
+            _trackKeys = false;
+            lock (_queueSync) _queue.Clear();
             _resetSinceForeground = true;
             _probeSeeded = false;
             _pendingSinceMs = -1;
-            Visible = false;
         }
 
-        private static bool[] ReadAllKeys()
+        private bool[] ReadTrackedKeys()
         {
             bool[] keys = new bool[256];
-            for (int vk = 1; vk < 256; vk++) keys[vk] = IsDown(vk);
+            keys[_mapKey & 255] = IsDown(_mapKey);
+            keys[_toggleKey & 255] = IsDown(_toggleKey);
+            keys[_waypointKey & 255] = IsDown(_waypointKey);
+            foreach (int vk in CloseKeys) keys[vk] = IsDown(vk);
             return keys;
         }
 

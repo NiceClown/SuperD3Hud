@@ -12,9 +12,13 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
+. (Join-Path $root 'compat\paths.ps1')
+$turboRoot = Get-TurboHudSourceRoot $root
 $binDir = Join-Path $root 'bin'
 $installerDir = Join-Path $root 'installer'
-$stageDir = Join-Path $installerDir 'stage'
+$stageRoot = Join-Path $installerDir 'stage'
+$stageId = [Guid]::NewGuid().ToString('N')
+$stageDir = Join-Path $stageRoot $stageId
 $payload = Join-Path $installerDir 'payload.zip'
 $setupExe = Join-Path $root 'SuperD3Hud-Setup.exe'
 
@@ -25,8 +29,13 @@ if (-not $SkipBuild) {
 }
 
 Write-Host 'Collecting the files...'
-if (Test-Path $stageDir) { Remove-Item $stageDir -Recurse -Force }
-New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+New-Item -ItemType Directory -Force -Path $stageRoot | Out-Null
+foreach ($dir in @($installerDir, $stageRoot)) {
+    if ((Get-Item -LiteralPath $dir).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        throw 'Unexpected link in installer staging path.'
+    }
+}
+New-Item -ItemType Directory -Path $stageDir -ErrorAction Stop | Out-Null
 
 function Add-File([string]$relative, [string]$source) {
     if (-not (Test-Path $source)) {
@@ -52,8 +61,8 @@ Add-File 'LICENSE' (Join-Path $root 'LICENSE')
 
 # The compiler that builds the plugins of the user on their own computer.
 $roslynSource = Join-Path $binDir 'roslyn'
-if (-not (Test-Path $roslynSource)) {
-    $roslynSource = 'D:\ARL\th\TurboHUD_LightningMOD_For_D3\TurboHUD\roslyn'
+if (-not (Test-Path (Join-Path $roslynSource 'csc.exe'))) {
+    $roslynSource = Join-Path $turboRoot 'roslyn'
 }
 if (-not (Test-Path (Join-Path $roslynSource 'csc.exe'))) { throw 'The Roslyn compiler is missing; the plugins would not build.' }
 $roslynTarget = Join-Path $stageDir 'roslyn'
@@ -108,6 +117,8 @@ LargeScale=1.0
 LargeOffsetX=0
 LargeOffsetY=0
 LargeAuto=1
+DetectionMode=Visual
+ShowBossDirection=1
 LargeFit=0
 LargeFollow=1
 Configured=1
@@ -173,6 +184,7 @@ $args = @(
     '/r:System.IO.Compression.FileSystem.dll',
     '/codepage:65001',
     ('/resource:' + $payload + ',SuperD3Hud.Setup.payload.zip'),
+    (Join-Path $root 'src\ReleaseInfo.cs'),
     (Join-Path $installerDir 'Setup.cs')
 )
 $output = & $csc @args 2>&1
@@ -181,7 +193,11 @@ foreach ($line in $output) { Write-Host $line }
 if ($code -ne 0) { throw 'csc failed with exit code ' + $code }
 
 Remove-Item $payload -Force -ErrorAction SilentlyContinue
-Remove-Item $stageDir -Recurse -Force -ErrorAction SilentlyContinue
+$stage = Get-Item -LiteralPath $stageDir
+$expected = [IO.Path]::GetFullPath((Join-Path $root "installer\stage\$stageId"))
+if ($stage.FullName -eq $expected -and -not ($stage.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+    Remove-Item -LiteralPath $stage.FullName -Recurse -Force -ErrorAction SilentlyContinue
+}
 
 $setupSize = [math]::Round((Get-Item $setupExe).Length / 1MB, 1)
 Write-Host ('Installer: ' + $setupExe + ' (' + $setupSize + ' MB)')

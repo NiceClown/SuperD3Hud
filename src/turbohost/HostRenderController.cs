@@ -37,8 +37,8 @@ namespace SuperD3Hud.TurboHost
             set { _renderEnabled = value; }
         }
 
-        public bool UiHidden { get { return false; } }
-        public bool IsAnyBlockingUiElementVisible { get { return false; } }
+        public bool UiHidden { get { return _context == null || !_context.GameRunning || !_context.PlayerKnown; } }
+        public bool IsAnyBlockingUiElementVisible { get { return _context != null && _context.LargeMapOpen; } }
 
         public IBrush CreateBrush(int a, int r, int g, int b, float strokeWidth,
                                   DashStyle dash = DashStyle.Solid,
@@ -81,6 +81,11 @@ namespace SuperD3Hud.TurboHost
             IUiElement element;
             if (_uiElements.TryGetValue(path, out element)) return element;
 
+            if (string.Equals(path, "Root.NormalLayer.minimap", StringComparison.OrdinalIgnoreCase)) return MinimapUiElement;
+            if (string.Equals(path, "Root.NormalLayer.world_map", StringComparison.OrdinalIgnoreCase)) return WorldMapUiElement;
+            if (string.Equals(path, "Root.NormalLayer.act_map", StringComparison.OrdinalIgnoreCase)) return ActMapUiElement;
+            if (string.Equals(path, "Root.NormalLayer.game_bottom_hud", StringComparison.OrdinalIgnoreCase)) return InGameBottomHudUiElement;
+            if (string.Equals(path, "Root.NormalLayer.monster_hp_bar", StringComparison.OrdinalIgnoreCase)) return MonsterHpBarUiElement;
             element = CreateKnownUiElement(path);
             if (element == null) element = new UiElement(path);
             _uiElements[path] = element;
@@ -99,7 +104,7 @@ namespace SuperD3Hud.TurboHost
 
         private bool IsInGameHudVisible()
         {
-            return _context != null && _context.GameRunning && !_context.LargeMapOpen;
+            return !UiHidden && !_context.LargeMapOpen;
         }
 
         private IUiElement CreateKnownUiElement(string path)
@@ -213,7 +218,7 @@ namespace SuperD3Hud.TurboHost
             get
             {
                 return GetOrCreateUiElement("Root.NormalLayer.game_bottom_hud",
-                    delegate { return _context != null && _context.GameRunning; },
+                    IsInGameHudVisible,
                     delegate
                     {
                         int w = _context == null || _context.WindowWidth <= 0 ? 1920 : _context.WindowWidth;
@@ -232,7 +237,7 @@ namespace SuperD3Hud.TurboHost
             get
             {
                 return GetOrCreateUiElement("Root.NormalLayer.monster_hp_bar",
-                    delegate { return _context != null && _context.GameRunning; },
+                    IsInGameHudVisible,
                     delegate
                     {
                         int w = _context == null || _context.WindowWidth <= 0 ? 1920 : _context.WindowWidth;
@@ -299,19 +304,8 @@ namespace SuperD3Hud.TurboHost
             get
             {
                 return GetOrCreateUiElement("Root.NormalLayer.minimap",
-                    delegate { return _context != null && _context.GameRunning && !_context.LargeMapOpen; },
-                    delegate
-                    {
-                        int w = _context == null || _context.WindowWidth <= 0 ? 1920 : _context.WindowWidth;
-                        int h = _context == null || _context.WindowHeight <= 0 ? 1080 : _context.WindowHeight;
-                        // Same geometry as MapOverlay.TryGetMinimapRect: the native
-                        // minimap is a 350 unit square scaled by height / 1200.
-                        float k = h / 1200f;
-                        float mw = 350f * k;
-                        float mx = w - 1f - 377f * k;
-                        float my = 54f * k;
-                        return new RectangleF(mx, my, mw, mw);
-                    });
+                    IsInGameHudVisible,
+                    delegate { return MapProjection.MinimapBounds(WindowWidthOrDefault, WindowHeightOrDefault); });
             }
         }
 
@@ -320,7 +314,7 @@ namespace SuperD3Hud.TurboHost
             get
             {
                 return GetOrCreateUiElement("Root.NormalLayer.nephalem_rift_bar",
-                    delegate { return _context != null && _context.GameRunning && (_context.SpecialArea == 1 || _context.RiftPercentage > 0); },
+                    delegate { return _context != null && _context.GameRunning && _context.SpecialArea == 1; },
                     delegate
                     {
                         int w = _context == null || _context.WindowWidth <= 0 ? 1920 : _context.WindowWidth;
@@ -338,7 +332,7 @@ namespace SuperD3Hud.TurboHost
             get
             {
                 return GetOrCreateUiElement("Root.NormalLayer.greater_rift_bar",
-                    delegate { return _context != null && _context.GameRunning && (_context.SpecialArea == 2 || _context.RiftPercentage > 0); },
+                    delegate { return _context != null && _context.GameRunning && _context.SpecialArea == 2; },
                     delegate
                     {
                         int w = _context == null || _context.WindowWidth <= 0 ? 1920 : _context.WindowWidth;
@@ -378,7 +372,7 @@ namespace SuperD3Hud.TurboHost
             get
             {
                 return GetOrCreateUiElement("Root.NormalLayer.world_map",
-                    delegate { return _context != null && _context.LargeMapOpen; },
+                    delegate { return !UiHidden && _context.LargeMapOpen; },
                     delegate
                     {
                         int w = _context == null || _context.WindowWidth <= 0 ? 1920 : _context.WindowWidth;
@@ -392,8 +386,10 @@ namespace SuperD3Hud.TurboHost
         {
             get
             {
+                // Only the area map has a detected zoom control. Do not report
+                // the separate act/waypoint screen as open at the same time.
                 return GetOrCreateUiElement("Root.NormalLayer.act_map",
-                    delegate { return _context != null && _context.LargeMapOpen; },
+                    delegate { return false; },
                     delegate
                     {
                         int w = _context == null || _context.WindowWidth <= 0 ? 1920 : _context.WindowWidth;
@@ -424,6 +420,14 @@ namespace SuperD3Hud.TurboHost
             if (float.IsNaN(x) || float.IsInfinity(x)) x = px;
             if (float.IsNaN(y) || float.IsInfinity(y)) y = py;
 
+            if (_context != null && _context.Projection.HasValue)
+            {
+                PointF point = _context.Projection.Value.Project(x, y);
+                mapX = point.X;
+                mapY = point.Y;
+                return;
+            }
+
             // Coordinates are rotated 45 degrees to match Diablo III's top-down minimap:
             float dx = x - px;
             float dy = y - py;
@@ -446,6 +450,8 @@ namespace SuperD3Hud.TurboHost
         {
             get
             {
+                if (_context != null && _context.Projection.HasValue)
+                    return (float)_context.Projection.Value.Scale;
                 if (_context != null && _context.LargeMapOpen)
                 {
                     int h = _context.WindowHeight;
